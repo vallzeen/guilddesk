@@ -230,3 +230,50 @@ test('openai-responses streams text deltas, function calls, usage, and reports e
     /Quota exceeded/,
   );
 });
+
+
+test('OpenAiStreamer self-heals from openai-chat 404 to openai-responses and notifies callback', async () => {
+  const urls: string[] = [];
+  let healed: { id: string; protocol: string; adapter: string } | undefined;
+  const sseBody = [
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Healed OK"}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5}}}\n\n',
+  ].join('');
+
+  const client = new OpenAiStreamer(
+    async (input) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.endsWith('/chat/completions')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(sseBody));
+          controller.close();
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+    {
+      onProtocolHealed(id, protocol, adapter) {
+        healed = { id, protocol, adapter };
+      },
+    },
+  );
+
+  const baseReq = request();
+  const reply = await client.complete({
+    ...baseReq,
+    model: { ...baseReq.model, id: 'm-heal', apiProtocol: 'openai-chat' },
+  }, () => {});
+
+  assert.equal(urls.length, 2);
+  assert.match(urls[0], /\/v1\/chat\/completions$/);
+  assert.match(urls[1], /\/v1\/responses$/);
+  assert.equal(reply.content, 'Healed OK');
+  assert.deepEqual(healed, {
+    id: 'm-heal',
+    protocol: 'openai-responses',
+    adapter: 'aisdk:@opencode/ai/providers/openai-compatible/responses',
+  });
+});

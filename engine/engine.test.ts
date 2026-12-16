@@ -419,3 +419,84 @@ test('SQLite persists apiProtocol/providerAdapter and model:test routes to /v1/r
   assert.equal(saved?.apiProtocol, 'openai-responses');
   assert.equal(saved?.providerAdapter, 'aisdk:@opencode/ai/providers/openai-compatible/responses');
 });
+
+
+test('discovery auto-detects apiProtocol and model:test self-heals endpoint mismatch to SQLite', async t => {
+  const provider = createServer((request, response) => {
+    if (request.url === '/v1/models') {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({
+        data: [
+          { id: 'openai/gpt-5-codex', name: 'GPT-5 Codex' },
+          { id: 'custom/fast-model', name: 'Fast Model', api_protocol: 'responses' },
+          { id: 'openai/gpt-4o-mini', name: 'GPT-4o Mini' },
+        ],
+      }));
+      return;
+    }
+    if (request.url === '/v1/chat/completions') {
+      response.writeHead(404).end('Use /v1/responses');
+      return;
+    }
+    if (request.url === '/v1/responses') {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ id: 'resp_healed', status: 'completed' }));
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  const port = (provider.address() as AddressInfo).port;
+
+  const discovered = await discoverProviderModels({
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    apiKey: 'secret',
+  });
+  const codex = discovered.find(m => m.modelId === 'openai/gpt-5-codex')!;
+  const explicitResp = discovered.find(m => m.modelId === 'custom/fast-model')!;
+  const mini = discovered.find(m => m.modelId === 'openai/gpt-4o-mini')!;
+  assert.equal(codex.apiProtocol, 'openai-responses');
+  assert.equal(codex.providerAdapter, 'aisdk:@opencode/ai/providers/openai-compatible/responses');
+  assert.equal(explicitResp.apiProtocol, 'openai-responses');
+  assert.equal(mini.apiProtocol, 'openai-chat');
+
+  const engine = await startServer({ databasePath: ':memory:', port: 0 });
+  t.after(async () => {
+    provider.closeAllConnections();
+    engine.server.closeAllConnections();
+    await engine.close();
+    await new Promise<void>(done => provider.close(() => done()));
+  });
+
+  const model: ModelProviderConfig = {
+    id: 'heal-test',
+    label: 'Heal Model',
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    apiKey: 'secret',
+    modelId: 'openai/gpt-5-codex',
+    apiProtocol: 'openai-chat',
+    supportedReasoning: ['off', 'medium'],
+    contextWindow: 128000,
+  };
+  engine.db.models.save(model);
+
+  const base = `127.0.0.1:${(engine.server.address() as AddressInfo).port}`;
+  const ws = new WebSocket(`ws://${base}/ws`);
+  await once(ws, 'open');
+  const resultPromise = new Promise<EngineWsEvent>((resolve) => {
+    ws.on('message', data => {
+      const ev = JSON.parse(data.toString()) as EngineWsEvent;
+      if (ev.type === 'model:test_result') resolve(ev);
+    });
+  });
+  ws.send(JSON.stringify({ type: 'model:test', config: model } satisfies ClientWsEvent));
+  const result = await resultPromise;
+  ws.close();
+
+  assert.equal(result.type, 'model:test_result');
+  assert.equal(result.ok, true);
+  assert.equal(result.detectedProtocol, 'openai-responses');
+  assert.equal(result.detectedAdapter, 'aisdk:@opencode/ai/providers/openai-compatible/responses');
+  assert.equal(engine.db.models.get('heal-test')?.apiProtocol, 'openai-responses');
+});

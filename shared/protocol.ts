@@ -36,6 +36,8 @@ export interface ModelProviderConfig {
 export interface DiscoveredModelItem {
   modelId: string;
   displayName: string;
+  apiProtocol: ApiProtocolFormat;
+  providerAdapter: string;
   contextWindow: number;
   supportedReasoning: ReasoningLevel[];
   rateLimitRpm?: number;
@@ -190,5 +192,13 @@ export type EngineWsEvent =
   | { type: 'telemetry:context'; groupId: string; items: AgentContextTelemetry[] }
   | { type: 'telemetry:activity'; item: AgentActivityLog }
   | { type: 'telemetry:warning'; item: WarningNoteItem }
-  | { type: 'model:test_result'; configId: string; ok: boolean; latencyMs: number; error?: string }
+  | {
+      type: 'model:test_result';
+      configId: string;
+      ok: boolean;
+      latencyMs: number;
+      error?: string;
+      detectedProtocol?: ApiProtocolFormat;
+      detectedAdapter?: string;
+    }
   | { type: 'notify:sound'; reason: 'agent_reply' | 'approval_required' };

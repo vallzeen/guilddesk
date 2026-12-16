@@ -9,7 +9,7 @@ import type {
 } from '../shared/protocol.js';
 import { openDatabase, type EngineDatabase } from './db/index.js';
 import { GuildEngine } from './orchestrator/guildEngine.ts';
-import { testModelConnection } from './orchestrator/openAiStream.ts';
+import { OpenAiStreamer, testModelConnection } from './orchestrator/openAiStream.ts';
 import { createSqliteRepositoryPort, createWorkspaceToolPort } from './orchestrator/ports.ts';
 import { TurnManager } from './orchestrator/turnManager.ts';
 import { ContextManager } from './tools/contextManager.js';
@@ -214,10 +214,23 @@ export async function startServer(options: ServerOptions = {}) {
   const terminal = new TerminalRunner(emit);
   const repository = createSqliteRepositoryPort(db, contextManager);
   const tools = createWorkspaceToolPort({ db, terminal, contextManager });
+  const streamer = new OpenAiStreamer(fetch, {
+    onProtocolHealed: (modelConfigId, healedProtocol, healedAdapter) => {
+      const saved = db.models.get(modelConfigId);
+      if (saved) {
+        db.models.save({
+          ...saved,
+          apiProtocol: healedProtocol,
+          providerAdapter: healedAdapter,
+        });
+      }
+    },
+  });
   const guildEngine = new GuildEngine({
     repository,
     tools,
     emit,
+    model: streamer,
     turns: turnManager,
   });
   const warnGroup = (groupId: string, agentId: string, error: unknown) => {
@@ -294,6 +307,8 @@ export async function startServer(options: ServerOptions = {}) {
             if (saved && saved.baseUrl === event.config.baseUrl && saved.modelId === event.config.modelId) {
               db.models.save({
                 ...saved,
+                ...(result.detectedProtocol ? { apiProtocol: result.detectedProtocol } : {}),
+                ...(result.detectedAdapter ? { providerAdapter: result.detectedAdapter } : {}),
                 lastTestStatus: result.ok ? 'ok' : 'error',
                 lastLatencyMs: result.latencyMs,
               });
@@ -304,6 +319,8 @@ export async function startServer(options: ServerOptions = {}) {
               ok: result.ok,
               latencyMs: result.latencyMs,
               ...(result.error ? { error: result.error } : {}),
+              ...(result.detectedProtocol ? { detectedProtocol: result.detectedProtocol } : {}),
+              ...(result.detectedAdapter ? { detectedAdapter: result.detectedAdapter } : {}),
             } satisfies EngineWsEvent));
           })
         : guildEngine.handle(event)

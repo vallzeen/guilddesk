@@ -10,6 +10,34 @@ export class ProviderStreamError extends Error {
   }
 }
 
+class HttpStatusError extends ProviderStreamError {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'HttpStatusError';
+  }
+}
+
+const MISMATCH_STATUS_CODES = new Set([400, 404, 405, 422, 502]);
+
+export function adapterForProtocol(protocol: ApiProtocolFormat): string {
+  switch (protocol) {
+    case 'openai-responses':
+      return 'aisdk:@opencode/ai/providers/openai-compatible/responses';
+    case 'anthropic':
+      return 'aisdk:@ai-sdk/anthropic';
+    case 'google':
+      return 'aisdk:@ai-sdk/google';
+    default:
+      return 'aisdk:@opencode/ai/providers/openai-compatible/chat';
+  }
+}
+
+function alternateOpenAiProtocol(protocol: ApiProtocolFormat): ApiProtocolFormat | undefined {
+  if (protocol === 'openai-chat') return 'openai-responses';
+  if (protocol === 'openai-responses') return 'openai-chat';
+  return undefined;
+}
+
 export function resolveApiProtocol(
   model: Pick<ModelProviderConfig, 'apiProtocol' | 'providerAdapter'>,
 ): ApiProtocolFormat {
@@ -176,68 +204,105 @@ async function readSseStream(
   }
 }
 
+async function probeProtocol(
+  config: ModelProviderConfig,
+  protocol: ApiProtocolFormat,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
+  let url: string;
+  let headers: Record<string, string>;
+  let body: Record<string, unknown>;
+
+  if (protocol === 'openai-responses') {
+    url = responsesUrl(config.baseUrl);
+    headers = {
+      'Content-Type': 'application/json',
+      ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
+    };
+    body = { model: config.modelId, input: 'ping', max_output_tokens: 16 };
+  } else if (protocol === 'anthropic') {
+    url = anthropicUrl(config.baseUrl);
+    headers = {
+      'Content-Type': 'application/json',
+      'anthropic-version': '2023-06-01',
+      ...(config.apiKey.trim() ? { 'x-api-key': config.apiKey.trim() } : {}),
+    };
+    body = { model: config.modelId, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] };
+  } else if (protocol === 'google') {
+    url = googleStreamUrl(config.baseUrl, config.modelId, config.apiKey);
+    headers = { 'Content-Type': 'application/json' };
+    body = { contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 16 } };
+  } else {
+    url = completionUrl(config.baseUrl);
+    headers = {
+      'Content-Type': 'application/json',
+      ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
+    };
+    body = { model: config.modelId, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 };
+  }
+
+  const response = await fetcher(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!response.ok) {
+    let detail = '';
+    try {
+      detail = (await response.text()).slice(0, 200);
+    } catch {
+      // ignore
+    }
+    return {
+      ok: false,
+      status: response.status,
+      error: `HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
+    };
+  }
+  await response.body?.cancel().catch(() => {});
+  return { ok: true };
+}
+
 export async function testModelConnection(
   config: ModelProviderConfig,
   fetcher: typeof fetch = fetch,
-): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+  detectedProtocol?: ApiProtocolFormat;
+  detectedAdapter?: string;
+}> {
   const start = Date.now();
   const protocol = resolveApiProtocol(config);
   const signal = AbortSignal.timeout(15_000);
   try {
-    let url: string;
-    let headers: Record<string, string>;
-    let body: Record<string, unknown>;
-
-    if (protocol === 'openai-responses') {
-      url = responsesUrl(config.baseUrl);
-      headers = {
-        'Content-Type': 'application/json',
-        ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
-      };
-      body = { model: config.modelId, input: 'ping', max_output_tokens: 16 };
-    } else if (protocol === 'anthropic') {
-      url = anthropicUrl(config.baseUrl);
-      headers = {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        ...(config.apiKey.trim() ? { 'x-api-key': config.apiKey.trim() } : {}),
-      };
-      body = { model: config.modelId, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] };
-    } else if (protocol === 'google') {
-      url = googleStreamUrl(config.baseUrl, config.modelId, config.apiKey);
-      headers = { 'Content-Type': 'application/json' };
-      body = { contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 16 } };
-    } else {
-      url = completionUrl(config.baseUrl);
-      headers = {
-        'Content-Type': 'application/json',
-        ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
-      };
-      body = { model: config.modelId, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 };
+    const first = await probeProtocol(config, protocol, fetcher, signal);
+    if (first.ok) {
+      return { ok: true, latencyMs: Date.now() - start };
     }
 
-    const response = await fetcher(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal,
-    });
-
-    if (!response.ok) {
-      let detail = '';
-      try {
-        detail = (await response.text()).slice(0, 200);
-      } catch {
-        // ignore
+    const alt = alternateOpenAiProtocol(protocol);
+    if (alt && first.status !== undefined && MISMATCH_STATUS_CODES.has(first.status)) {
+      const second = await probeProtocol(config, alt, fetcher, signal);
+      if (second.ok) {
+        return {
+          ok: true,
+          latencyMs: Date.now() - start,
+          detectedProtocol: alt,
+          detectedAdapter: adapterForProtocol(alt),
+        };
       }
-      return {
-        ok: false,
-        latencyMs: Date.now() - start,
-        error: `HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
-      };
     }
-    await response.body?.cancel().catch(() => {});
-    return { ok: true, latencyMs: Date.now() - start };
+
+    return {
+      ok: false,
+      latencyMs: Date.now() - start,
+      error: first.error,
+    };
   } catch (error) {
     return {
       ok: false,
@@ -247,12 +312,22 @@ export async function testModelConnection(
   }
 }
 
-/** Tidak memakai SDK. Mendukung openai-chat, openai-responses, anthropic, dan google. */
+export interface OpenAiStreamerOptions {
+  onProtocolHealed?: (
+    modelConfigId: string,
+    apiProtocol: ApiProtocolFormat,
+    providerAdapter: string,
+  ) => void;
+}
+
+/** Tidak memakai SDK. Mendukung openai-chat, openai-responses, anthropic, dan google dengan auto-fallback. */
 export class OpenAiStreamer implements ModelPort {
   private fetcher: typeof fetch;
+  private onProtocolHealed?: OpenAiStreamerOptions['onProtocolHealed'];
 
-  constructor(fetcher: typeof fetch = fetch) {
+  constructor(fetcher: typeof fetch = fetch, options: OpenAiStreamerOptions = {}) {
     this.fetcher = fetcher;
+    this.onProtocolHealed = options.onProtocolHealed;
   }
 
   async complete(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
@@ -262,10 +337,39 @@ export class OpenAiStreamer implements ModelPort {
       throw new ProviderStreamError('Model reasoning level unsupported');
     }
     const protocol = resolveApiProtocol(request.model);
-    if (protocol === 'openai-responses') return this.completeResponses(request, onDelta);
     if (protocol === 'anthropic') return this.completeAnthropic(request, onDelta);
     if (protocol === 'google') return this.completeGoogle(request, onDelta);
-    return this.completeChat(request, onDelta);
+
+    try {
+      return protocol === 'openai-responses'
+        ? await this.completeResponses(request, onDelta)
+        : await this.completeChat(request, onDelta);
+    } catch (error) {
+      const alt = alternateOpenAiProtocol(protocol);
+      if (
+        alt &&
+        !signal.aborted &&
+        error instanceof HttpStatusError &&
+        MISMATCH_STATUS_CODES.has(error.status)
+      ) {
+        const altAdapter = adapterForProtocol(alt);
+        const healedRequest: ModelRequest = {
+          ...request,
+          model: {
+            ...request.model,
+            apiProtocol: alt,
+            providerAdapter: altAdapter,
+          },
+        };
+        const reply =
+          alt === 'openai-responses'
+            ? await this.completeResponses(healedRequest, onDelta)
+            : await this.completeChat(healedRequest, onDelta);
+        this.onProtocolHealed?.(request.model.id, alt, altAdapter);
+        return reply;
+      }
+      throw error;
+    }
   }
 
   private async completeChat(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
@@ -292,7 +396,7 @@ export class OpenAiStreamer implements ModelPort {
       }), signal);
       if (!response.ok || !response.body) {
         if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
-        throw new ProviderStreamError('Model request failed');
+        throw new HttpStatusError('Model request failed', response.status);
       }
       reader = response.body.getReader();
       if (signal.aborted) { cancel(); throw abortError(); }
@@ -468,7 +572,7 @@ export class OpenAiStreamer implements ModelPort {
 
       if (!response.ok || !response.body) {
         if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
-        throw new ProviderStreamError('Model request failed');
+        throw new HttpStatusError('Model request failed', response.status);
       }
 
       const reply: ModelReply = { content: '', toolCalls: [] };

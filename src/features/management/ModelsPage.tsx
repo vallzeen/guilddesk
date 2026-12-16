@@ -106,15 +106,23 @@ function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
 }
 
+interface TestModelResult {
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+  detectedProtocol?: ApiProtocolFormat;
+  detectedAdapter?: string;
+}
+
 function testModel(
   config: ModelProviderConfig,
   endpoint: string,
-  onResult: (result: { ok: boolean; latencyMs: number; error?: string }) => void,
+  onResult: (result: TestModelResult) => void,
 ): () => void {
   let settled = false;
   const started = performance.now();
   let socket: WebSocket;
-  const finish = (result: { ok: boolean; latencyMs: number; error?: string }) => {
+  const finish = (result: TestModelResult) => {
     if (settled) return;
     settled = true;
     window.clearTimeout(timeout);
@@ -141,7 +149,13 @@ function testModel(
       try {
         const event = JSON.parse(String(message.data)) as EngineWsEvent;
         if (event.type === "model:test_result" && event.configId === config.id) {
-          finish({ ok: event.ok, latencyMs: event.latencyMs, error: event.error });
+          finish({
+            ok: event.ok,
+            latencyMs: event.latencyMs,
+            error: event.error,
+            detectedProtocol: event.detectedProtocol,
+            detectedAdapter: event.detectedAdapter,
+          });
         }
       } catch {
         // Ignore unrelated frames
@@ -379,10 +393,8 @@ export function ModelsPage() {
         baseUrl: cleanUrl,
         apiKey: discoveryModal.apiKey,
         modelId: item.modelId,
-        apiProtocol: discoveryModal.apiProtocol,
-        ...(discoveryModal.providerAdapter.trim()
-          ? { providerAdapter: discoveryModal.providerAdapter.trim() }
-          : {}),
+        apiProtocol: item.apiProtocol ?? discoveryModal.apiProtocol,
+        providerAdapter: item.providerAdapter || discoveryModal.providerAdapter.trim(),
         supportedReasoning: item.supportedReasoning,
         contextWindow: item.contextWindow,
         ...(item.rateLimitRpm !== undefined
@@ -438,9 +450,12 @@ export function ModelsPage() {
   function runTest(model: ModelProviderConfig) {
     setTestingId(model.id);
     setErrorMsg("");
+    setSuccessMsg("");
     testModel(model, engineUrl, (result) => {
       const updated: ModelProviderConfig = {
         ...model,
+        ...(result.detectedProtocol ? { apiProtocol: result.detectedProtocol } : {}),
+        ...(result.detectedAdapter ? { providerAdapter: result.detectedAdapter } : {}),
         lastTestStatus: result.ok ? "ok" : "error",
         lastLatencyMs: result.latencyMs,
       };
@@ -449,7 +464,13 @@ export function ModelsPage() {
       );
       void upsertModel(updated);
       setTestingId("");
-      if (result.error) setErrorMsg(result.error);
+      if (result.error) {
+        setErrorMsg(result.error);
+      } else if (result.detectedProtocol) {
+        setSuccessMsg(
+          `Terhubung (Otomatis disesuaikan ke ${protocolBadgeLabel(result.detectedProtocol)})`,
+        );
+      }
     });
   }
 
@@ -855,6 +876,11 @@ export function ModelsPage() {
                                 ...current,
                                 apiProtocol: preset.apiProtocol,
                                 providerAdapter: preset.providerAdapter,
+                                items: current.items.map((item) => ({
+                                  ...item,
+                                  apiProtocol: preset.apiProtocol,
+                                  providerAdapter: preset.providerAdapter,
+                                })),
                               }
                             : current,
                         )
@@ -967,6 +993,19 @@ export function ModelsPage() {
                         </label>
 
                         <div className="discovery-badges">
+                          <span
+                            className={`meta-pill ${
+                              item.apiProtocol === "openai-responses"
+                                ? "pill-reasoning"
+                                : item.apiProtocol === "anthropic"
+                                  ? "pill-api"
+                                  : item.apiProtocol === "google"
+                                    ? "pill-free"
+                                    : "pill-ctx"
+                            }`}
+                          >
+                            {protocolBadgeLabel(item.apiProtocol)}
+                          </span>
                           <span className="meta-pill pill-ctx">
                             {formatContext(item.contextWindow)}
                           </span>

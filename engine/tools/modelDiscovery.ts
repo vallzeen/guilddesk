@@ -1,4 +1,4 @@
-import type { DiscoveredModelItem, ReasoningLevel } from '../../shared/protocol.js';
+import type { ApiProtocolFormat, DiscoveredModelItem, ReasoningLevel } from '../../shared/protocol.js';
 
 export interface DiscoverProviderOptions {
   providerName?: string;
@@ -10,6 +10,19 @@ export interface DiscoverProviderOptions {
 
 const ALL_REASONING: ReasoningLevel[] = ['off', 'low', 'medium', 'high'];
 const NO_REASONING: ReasoningLevel[] = ['off'];
+
+export function defaultAdapterForProtocol(protocol: ApiProtocolFormat): string {
+  switch (protocol) {
+    case 'openai-responses':
+      return 'aisdk:@opencode/ai/providers/openai-compatible/responses';
+    case 'anthropic':
+      return 'aisdk:@ai-sdk/anthropic';
+    case 'google':
+      return 'aisdk:@ai-sdk/google';
+    default:
+      return 'aisdk:@opencode/ai/providers/openai-compatible/chat';
+  }
+}
 
 export function modelsEndpointUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim();
@@ -140,6 +153,88 @@ function detectLimits(item: Record<string, unknown>, isFree: boolean): { rateLim
   };
 }
 
+function detectProtocolAndAdapter(
+  item: Record<string, unknown>,
+  modelId: string,
+  baseUrl: string,
+): { apiProtocol: ApiProtocolFormat; providerAdapter: string; fromApi: boolean } {
+  const rawHints: string[] = [];
+  for (const key of ['api_protocol', 'api_type', 'endpoint', 'format', 'sdk'] as const) {
+    const val = item[key];
+    if (typeof val === 'string' && val.trim()) rawHints.push(val.toLowerCase());
+  }
+  if (Array.isArray(item.supported_endpoints)) {
+    for (const ep of item.supported_endpoints) {
+      if (typeof ep === 'string' && ep.trim()) rawHints.push(ep.toLowerCase());
+    }
+  }
+  const combinedHints = rawHints.join(' ');
+  if (combinedHints) {
+    if (combinedHints.includes('/responses') || combinedHints.includes('responses')) {
+      return {
+        apiProtocol: 'openai-responses',
+        providerAdapter: defaultAdapterForProtocol('openai-responses'),
+        fromApi: true,
+      };
+    }
+    if (combinedHints.includes('anthropic') || combinedHints.includes('/messages')) {
+      return {
+        apiProtocol: 'anthropic',
+        providerAdapter: defaultAdapterForProtocol('anthropic'),
+        fromApi: true,
+      };
+    }
+    if (combinedHints.includes('google') || combinedHints.includes('generatecontent')) {
+      return {
+        apiProtocol: 'google',
+        providerAdapter: defaultAdapterForProtocol('google'),
+        fromApi: true,
+      };
+    }
+    if (combinedHints.includes('chat/completions') || combinedHints.includes('openai-chat')) {
+      return {
+        apiProtocol: 'openai-chat',
+        providerAdapter: defaultAdapterForProtocol('openai-chat'),
+        fromApi: true,
+      };
+    }
+  }
+
+  const lowerUrl = baseUrl.toLowerCase();
+  if (lowerUrl.includes('anthropic.com') && !lowerUrl.includes('/openai')) {
+    return {
+      apiProtocol: 'anthropic',
+      providerAdapter: defaultAdapterForProtocol('anthropic'),
+      fromApi: false,
+    };
+  }
+  if (lowerUrl.includes('generativelanguage.googleapis.com') && !lowerUrl.includes('/openai')) {
+    return {
+      apiProtocol: 'google',
+      providerAdapter: defaultAdapterForProtocol('google'),
+      fromApi: false,
+    };
+  }
+
+  const lowerId = modelId.toLowerCase();
+  if (
+    /codex|gpt-5-codex|gpt-5\.1-codex|gpt-5-pro|o3-pro/.test(lowerId) ||
+    lowerId.endsWith('-responses')
+  ) {
+    return {
+      apiProtocol: 'openai-responses',
+      providerAdapter: defaultAdapterForProtocol('openai-responses'),
+      fromApi: false,
+    };
+  }
+
+  return {
+    apiProtocol: 'openai-chat',
+    providerAdapter: defaultAdapterForProtocol('openai-chat'),
+    fromApi: false,
+  };
+}
+
 export async function discoverProviderModels(
   options: DiscoverProviderOptions,
 ): Promise<DiscoveredModelItem[]> {
@@ -219,6 +314,7 @@ export async function discoverProviderModels(
       (typeof item.display_name === 'string' && item.display_name.trim()) ||
       modelId;
 
+    const protocolInfo = detectProtocolAndAdapter(item, modelId, options.baseUrl);
     const context = detectContextWindow(item, modelId);
     const reasoning = detectReasoning(item, modelId);
     const isFree = detectFree(item, modelId);
@@ -227,11 +323,13 @@ export async function discoverProviderModels(
     models.push({
       modelId,
       displayName,
+      apiProtocol: protocolInfo.apiProtocol,
+      providerAdapter: protocolInfo.providerAdapter,
       contextWindow: context.value,
       supportedReasoning: reasoning.levels,
       ...limits,
       isFree,
-      metadataSource: context.fromApi || reasoning.fromApi ? 'api' : 'inferred',
+      metadataSource: protocolInfo.fromApi || context.fromApi || reasoning.fromApi ? 'api' : 'inferred',
     });
   }
 
