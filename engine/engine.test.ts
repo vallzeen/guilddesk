@@ -13,6 +13,7 @@ import { startServer } from './server.js';
 import { loadAttachment } from './tools/attachmentLoader.js';
 import { ContextManager } from './tools/contextManager.js';
 import { createFsSandbox } from './tools/fsSandbox.js';
+import { discoverProviderModels, modelsEndpointUrl } from './tools/modelDiscovery.js';
 import { webResearch } from './tools/webResearchTool.js';
 
 const groupFor = (directoryPath: string): ChatGroup => ({
@@ -229,4 +230,123 @@ test('REST and WebSocket bridge stream replies, gate terminal commands and stop 
   const usage = await (await fetch(`http://${base}/api/usage?groupId=${group.id}`)).json();
   assert.ok(usage.length > 0);
   assert.ok(usage.every((item: { promptTokens: number }) => item.promptTokens === 30));
+});
+
+
+test('model discovery normalizes URLs, detects metadata/fallbacks, and supports batch save', async t => {
+  assert.equal(modelsEndpointUrl('https://api.example.com'), 'https://api.example.com/v1/models');
+  assert.equal(modelsEndpointUrl('https://api.example.com/v1/'), 'https://api.example.com/v1/models');
+  assert.equal(modelsEndpointUrl('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/v1/models');
+  assert.equal(modelsEndpointUrl('https://api.example.com/v1/models'), 'https://api.example.com/v1/models');
+
+  const provider = createServer((request, response) => {
+    if (request.url !== '/v1/models') {
+      response.writeHead(404).end();
+      return;
+    }
+    if (request.headers.authorization !== 'Bearer secret-key') {
+      response.writeHead(401).end('Unauthorized');
+      return;
+    }
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({
+      data: [
+        {
+          id: 'google/gemini-3-pro:free',
+          name: 'Gemini 3 Pro Free',
+          context_length: 1000000,
+          supported_parameters: ['temperature', 'reasoning'],
+        },
+        {
+          id: 'anthropic/claude-sonnet-4',
+          name: 'Claude Sonnet 4',
+        },
+        {
+          id: 'openai/gpt-4o-mini',
+          name: 'GPT-4o Mini',
+          per_request_limits: { rpm: 120, tpm: 250000 },
+        },
+      ],
+    }));
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  const port = (provider.address() as AddressInfo).port;
+  const engine = await startServer({ databasePath: ':memory:', port: 0 });
+  t.after(async () => {
+    await engine.close();
+    await new Promise<void>(done => provider.close(() => done()));
+  });
+
+  const discovered = await discoverProviderModels({
+    providerName: 'OpenRouter',
+    baseUrl: `http://127.0.0.1:${port}`,
+    apiKey: 'secret-key',
+  });
+  assert.equal(discovered.length, 3);
+  const gemini = discovered.find(m => m.modelId === 'google/gemini-3-pro:free')!;
+  assert.equal(gemini.contextWindow, 1000000);
+  assert.deepEqual(gemini.supportedReasoning, ['off', 'low', 'medium', 'high']);
+  assert.equal(gemini.isFree, true);
+  assert.equal(gemini.rateLimitRpm, 20);
+  assert.equal(gemini.metadataSource, 'api');
+
+  const claude = discovered.find(m => m.modelId === 'anthropic/claude-sonnet-4')!;
+  assert.equal(claude.contextWindow, 200000);
+  assert.deepEqual(claude.supportedReasoning, ['off', 'low', 'medium', 'high']);
+  assert.equal(claude.metadataSource, 'inferred');
+
+  const mini = discovered.find(m => m.modelId === 'openai/gpt-4o-mini')!;
+  assert.equal(mini.contextWindow, 128000);
+  assert.deepEqual(mini.supportedReasoning, ['off']);
+  assert.equal(mini.rateLimitRpm, 120);
+  assert.equal(mini.tokenLimitTpm, 250000);
+
+  const base = `127.0.0.1:${(engine.server.address() as AddressInfo).port}`;
+  const discoverRes = await fetch(`http://${base}/api/providers/discover`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      providerName: 'OpenRouter',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'secret-key',
+    }),
+  });
+  assert.equal(discoverRes.status, 201);
+  const discoverJson = await discoverRes.json() as { ok: boolean; models: unknown[] };
+  assert.equal(discoverJson.ok, true);
+  assert.equal(discoverJson.models.length, 3);
+
+  const batchRes = await fetch(`http://${base}/api/models/batch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify([
+      {
+        id: 'm1',
+        label: 'Gemini 3 Pro Free',
+        providerName: 'OpenRouter',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'secret-key',
+        modelId: gemini.modelId,
+        supportedReasoning: gemini.supportedReasoning,
+        contextWindow: gemini.contextWindow,
+        rateLimitRpm: gemini.rateLimitRpm,
+      },
+      {
+        id: 'm2',
+        label: 'GPT-4o Mini',
+        providerName: 'OpenRouter',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'secret-key',
+        modelId: mini.modelId,
+        supportedReasoning: mini.supportedReasoning,
+        contextWindow: mini.contextWindow,
+        rateLimitRpm: mini.rateLimitRpm,
+        tokenLimitTpm: mini.tokenLimitTpm,
+      },
+    ]),
+  });
+  assert.equal(batchRes.status, 201);
+  assert.equal(engine.db.models.list().length, 2);
+  assert.equal(engine.db.models.get('m1')?.providerName, 'OpenRouter');
 });

@@ -2,6 +2,7 @@ import type {
   AgentProfileConfig,
   ChatGroup,
   ChatMessage,
+  DiscoveredModelItem,
   ModelProviderConfig,
   NotificationSettings,
   UsageFilterParams,
@@ -85,6 +86,50 @@ export async function deleteModel(id: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function discoverProviderModels(payload: {
+  providerName?: string;
+  baseUrl: string;
+  apiKey: string;
+}): Promise<{ ok: boolean; models?: DiscoveredModelItem[]; error?: string }> {
+  try {
+    const response = await fetch(`${ENGINE_HTTP_URL}/api/providers/discover`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await response.json()) as {
+      ok?: boolean;
+      models?: DiscoveredModelItem[];
+      error?: string;
+    };
+    if (!response.ok || !data.ok) {
+      return {
+        ok: false,
+        error: data.error || `Gagal mengambil daftar model (HTTP ${response.status}).`,
+      };
+    }
+    return { ok: true, models: data.models ?? [] };
+  } catch {
+    return {
+      ok: false,
+      error: `Tidak dapat terhubung ke engine lokal (${ENGINE_HTTP_URL}). Pastikan engine berjalan.`,
+    };
+  }
+}
+
+export async function saveModelsBatch(
+  models: ModelProviderConfig[],
+): Promise<ModelProviderConfig[] | null> {
+  const result = await requestJson<{ ok: boolean; models: ModelProviderConfig[] }>(
+    "/api/models/batch",
+    {
+      method: "POST",
+      body: JSON.stringify(models),
+    },
+  );
+  return result?.models ?? null;
 }
 
 export function fetchAgents(): Promise<AgentProfileConfig[] | null> {

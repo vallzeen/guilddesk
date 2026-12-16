@@ -14,6 +14,7 @@ export type NavPage = 'chat' | 'notifications' | 'agents' | 'models' | 'usage';
 export interface ModelProviderConfig {
   id: string;
   label: string;
+  providerName?: string;
   baseUrl: string;
   apiKey: string;
   modelId: string;
@@ -23,6 +24,17 @@ export interface ModelProviderConfig {
   tokenLimitTpm?: number;
   lastTestStatus?: 'untested' | 'ok' | 'error';
   lastLatencyMs?: number;
+}
+
+export interface DiscoveredModelItem {
+  modelId: string;
+  displayName: string;
+  contextWindow: number;
+  supportedReasoning: ReasoningLevel[];
+  rateLimitRpm?: number;
+  tokenLimitTpm?: number;
+  isFree?: boolean;
+  metadataSource: 'api' | 'inferred';
 }
 
 export interface AgentProfileConfig {

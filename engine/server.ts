@@ -13,6 +13,7 @@ import { createSqliteRepositoryPort, createWorkspaceToolPort } from './orchestra
 import { TurnManager } from './orchestrator/turnManager.ts';
 import { ContextManager } from './tools/contextManager.js';
 import { resolveSandboxPath } from './tools/fsSandbox.js';
+import { discoverProviderModels } from './tools/modelDiscovery.js';
 import { TerminalRunner } from './tools/terminalRunner.js';
 
 const id = z.string().min(1).max(200);
@@ -25,11 +26,20 @@ const groupSchema = z.object({
   executionMode: mode, planApproved: z.boolean(),
 }) satisfies z.ZodType<ChatGroup>;
 const modelSchema = z.object({
-  id, label: z.string().min(1), baseUrl: z.url({ protocol: /^https?$/ }), apiKey: z.string(), modelId: z.string().min(1),
+  id, label: z.string().min(1), providerName: z.string().optional(), baseUrl: z.url({ protocol: /^https?$/ }), apiKey: z.string(), modelId: z.string().min(1),
   supportedReasoning: z.array(reasoning), contextWindow: z.number().int().positive(),
   rateLimitRpm: z.number().positive().optional(), tokenLimitTpm: z.number().positive().optional(),
   lastTestStatus: z.enum(['untested', 'ok', 'error']).optional(), lastLatencyMs: z.number().nonnegative().optional(),
 }) satisfies z.ZodType<ModelProviderConfig>;
+const discoverSchema = z.object({
+  providerName: z.string().optional(),
+  baseUrl: z.url({ protocol: /^https?$/ }),
+  apiKey: z.string(),
+});
+const batchModelsSchema = z.union([
+  z.array(modelSchema),
+  z.object({ models: z.array(modelSchema) }),
+]);
 const agentSchema = z.object({
   id, role: z.enum(['lead', 'product', 'research', 'frontend', 'coder', 'security', 'reviewer', 'custom']),
   handle: z.string().min(1), displayName: z.string().min(1), avatarUrl: z.string().optional(),
@@ -108,6 +118,21 @@ async function rest(request: IncomingMessage, url: URL, db: EngineDatabase) {
     if (child === 'warnings') return db.warnings.forGroup(itemId);
   }
   if (child) throw new HttpError(404, 'Route not found.');
+  if (collection === 'providers' && itemId === 'discover' && !child && method === 'POST') {
+    const input = discoverSchema.parse(await body(request));
+    try {
+      const models = await discoverProviderModels(input);
+      return { ok: true, models };
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : 'Gagal mengambil daftar model dari provider.');
+    }
+  }
+  if (collection === 'models' && itemId === 'batch' && !child && method === 'POST') {
+    const parsed = batchModelsSchema.parse(await body(request));
+    const list = Array.isArray(parsed) ? parsed : parsed.models;
+    const saved = db.transaction(() => list.map((item) => db.models.save(item)));
+    return { ok: true, models: saved };
+  }
   if (collection === 'notifications' && !itemId) {
     if (method === 'GET') return db.notifications.get();
     if (method === 'PUT') return db.notifications.save(settingsSchema.parse(await body(request)));
