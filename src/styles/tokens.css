@@ -1,0 +1,42 @@
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #0d0c14;
+  --bg-surface: #13111c;
+  --bg-elevated: #1b1829;
+  --bg-bubble-user: #242a52;
+  --border-subtle: #2a253f;
+  --accent-primary: #4a65f2;
+  --accent-secondary: #553f83;
+  --text-primary: #f3f4f6;
+  --text-muted: #9ca3af;
+  --terminal-bg: #09080f;
+  --terminal-text: #e2e8f0;
+
+  /* Identitas 7 Agent */
+  --agent-lead: #4a65f2;
+  --agent-product: #8b5cf6;
+  --agent-research: #06b6d4;
+  --agent-frontend: #ec4899;
+  --agent-coder: #10b981;
+  --agent-security: #f59e0b;
+  --agent-reviewer: #f97316;
+
+  /* Status */
+  --status-success: #10b981;
+  --status-warning: #f59e0b;
+  --status-danger: #ef4444;
+}
+
+[data-theme="light"] {
+  --bg-canvas: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f1f5f9;
+  --bg-bubble-user: #e0e7ff;
+  --border-subtle: #cbd5e1;
+  --accent-primary: #4a65f2;
+  --accent-secondary: #553f83;
+  --text-primary: #0f172a;
+  --text-muted: #475569;
+  --terminal-bg: #1e293b;
+  --terminal-text: #f8fafc;
+}
