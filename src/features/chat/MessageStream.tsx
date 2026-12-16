@@ -1,0 +1,399 @@
+import React, { useEffect, useRef } from "react";
+import {
+  Check,
+  CheckCheck,
+  CheckCircle2,
+  ClipboardList,
+  FileCode2,
+  FileMinus2,
+  FilePlus2,
+  Image as ImageIcon,
+  Paperclip,
+  RotateCcw,
+  Terminal,
+  XCircle,
+} from "lucide-react";
+import type {
+  ChatMessage,
+  FileDiffSummary,
+  PlanProposal,
+  TerminalExecution,
+} from "../../../shared/protocol";
+import { Badge, Button } from "../../components/ui";
+import { CORE_AGENT_MAP } from "./constants";
+
+export interface MessageStreamProps {
+  messages: ChatMessage[];
+  onPlanDecision: (planId: string, decision: "approve" | "revise") => void;
+  onTerminalDecision: (execId: string, decision: "approve" | "reject") => void;
+}
+
+function formatClock(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleTimeString("id-ID", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+const PlanApprovalCard: React.FC<{
+  plan: PlanProposal;
+  onDecide: (decision: "approve" | "revise") => void;
+}> = ({ plan, onDecide }) => {
+  const statusBadge =
+    plan.status === "approved" ? (
+      <Badge variant="success">Disetujui</Badge>
+    ) : plan.status === "revision_requested" ? (
+      <Badge variant="warning">Revisi Diminta</Badge>
+    ) : (
+      <Badge variant="primary">Menunggu Persetujuan</Badge>
+    );
+
+  return (
+    <div className="mt-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 p-3">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <ClipboardList className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+          <span className="text-xs font-bold text-[var(--text-primary)] truncate">
+            {plan.title}
+          </span>
+        </div>
+        {statusBadge}
+      </div>
+
+      <ol className="mt-2.5 space-y-1.5">
+        {plan.steps.map((step, index) => (
+          <li
+            key={step.id}
+            className="flex items-start gap-2 rounded-lg bg-[var(--bg-surface)]/70 px-2.5 py-1.5 text-xs"
+          >
+            <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] text-[10px] font-mono-num text-[var(--text-muted)]">
+              {step.done ? (
+                <Check className="h-3 w-3 text-[var(--status-success)]" />
+              ) : (
+                index + 1
+              )}
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="text-[var(--text-primary)] leading-snug">
+                {step.title}
+              </p>
+              <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                {step.assignedTo}
+              </span>
+            </div>
+          </li>
+        ))}
+      </ol>
+
+      {plan.status === "pending" && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Button
+            variant="primary"
+            size="xs"
+            onClick={() => onDecide("approve")}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            <span>Setujui &amp; Mulai Eksekusi</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() => onDecide("revise")}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>Minta Revisi</span>
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const TerminalExecutionCard: React.FC<{
+  exec: TerminalExecution;
+  onDecide: (decision: "approve" | "reject") => void;
+}> = ({ exec, onDecide }) => {
+  const statusMap: Record<
+    TerminalExecution["status"],
+    { label: string; variant: "warning" | "primary" | "success" | "danger" }
+  > = {
+    waiting_approval: { label: "Menunggu Izin", variant: "warning" },
+    running: { label: "Berjalan", variant: "primary" },
+    success: { label: "Selesai", variant: "success" },
+    rejected: { label: "Ditolak", variant: "danger" },
+    error: { label: "Gagal", variant: "danger" },
+  };
+  const st = statusMap[exec.status];
+
+  return (
+    <div className="mt-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--terminal-bg)] text-[var(--terminal-text)]">
+      <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+          <code className="truncate text-xs font-mono font-medium">
+            $ {exec.command}
+          </code>
+        </div>
+        <Badge variant={st.variant}>{st.label}</Badge>
+      </div>
+
+      <div className="px-3 py-2 text-[11px] font-mono leading-relaxed max-h-48 overflow-y-auto whitespace-pre-wrap break-words">
+        {exec.stdout ? (
+          <span>{exec.stdout}</span>
+        ) : (
+          <span className="opacity-50">Menunggu output terminal...</span>
+        )}
+        {exec.stderr ? (
+          <div className="mt-1 text-[var(--status-danger)]">{exec.stderr}</div>
+        ) : null}
+      </div>
+
+      {exec.status === "waiting_approval" && (
+        <div className="flex items-center justify-between gap-2 border-t border-white/10 bg-white/[0.03] px-3 py-2">
+          <span className="truncate text-[11px] font-mono opacity-70">
+            cwd: {exec.cwd}
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button
+              variant="success"
+              size="xs"
+              onClick={() => onDecide("approve")}
+            >
+              <Check className="h-3.5 w-3.5" />
+              <span>Approve</span>
+            </Button>
+            <Button
+              variant="danger"
+              size="xs"
+              onClick={() => onDecide("reject")}
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              <span>Reject</span>
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const FileDiffCard: React.FC<{ diffs: FileDiffSummary[] }> = ({ diffs }) => {
+  const totalAdd = diffs.reduce((acc, d) => acc + d.additions, 0);
+  const totalDel = diffs.reduce((acc, d) => acc + d.deletions, 0);
+
+  return (
+    <div className="mt-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 p-3">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <span className="text-xs font-bold text-[var(--text-primary)]">
+          Ringkasan Perubahan Berkas ({diffs.length})
+        </span>
+        <div className="flex items-center gap-2 text-[11px] font-mono-num">
+          <span className="text-[var(--status-success)]">+{totalAdd}</span>
+          <span className="text-[var(--status-danger)]">-{totalDel}</span>
+        </div>
+      </div>
+
+      <div className="space-y-1">
+        {diffs.map((diff) => {
+          const Icon =
+            diff.action === "created"
+              ? FilePlus2
+              : diff.action === "deleted"
+                ? FileMinus2
+                : FileCode2;
+          const iconColor =
+            diff.action === "created"
+              ? "text-[var(--status-success)]"
+              : diff.action === "deleted"
+                ? "text-[var(--status-danger)]"
+                : "text-[var(--accent-primary)]";
+
+          return (
+            <div
+              key={`${diff.action}-${diff.filePath}`}
+              className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)]/75 px-2.5 py-1.5 text-xs"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Icon className={["h-3.5 w-3.5 shrink-0", iconColor].join(" ")} />
+                <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                  {diff.filePath}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5 text-[11px] font-mono-num">
+                {diff.additions > 0 && (
+                  <span className="text-[var(--status-success)]">
+                    +{diff.additions}
+                  </span>
+                )}
+                {diff.deletions > 0 && (
+                  <span className="text-[var(--status-danger)]">
+                    -{diff.deletions}
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+export const MessageStream: React.FC<MessageStreamProps> = ({
+  messages,
+  onPlanDecision,
+  onTerminalDecision,
+}) => {
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length]);
+
+  return (
+    <div className="flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-4 py-4 space-y-3.5">
+      {messages.length === 0 ? (
+        <div className="flex h-full flex-col items-center justify-center text-center px-6">
+          <p className="text-sm font-semibold text-[var(--text-primary)]">
+            Belum ada percakapan di grup ini
+          </p>
+          <p className="mt-1 text-xs text-[var(--text-muted)] max-w-sm">
+            Ketik pesan dan gunakan <code className="font-mono">@lead</code> atau{" "}
+            <code className="font-mono">@all</code> untuk mulai berkolaborasi
+            dengan 7 agent GuildDesk.
+          </p>
+        </div>
+      ) : (
+        messages.map((msg) => {
+          if (msg.senderType === "system") {
+            return (
+              <div key={msg.id} className="flex justify-center">
+                <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
+                  {msg.content}
+                </span>
+              </div>
+            );
+          }
+
+          if (msg.senderType === "user") {
+            return (
+              <div key={msg.id} className="flex justify-end">
+                <div className="max-w-[78%] rounded-2xl rounded-tr-sm bg-[var(--bg-bubble-user)] px-3.5 py-2.5 text-[var(--text-primary)] shadow-xs">
+                  <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed">
+                    {msg.content}
+                  </p>
+
+                  {msg.attachments.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {msg.attachments.map((att) => (
+                        <span
+                          key={att.id}
+                          className="inline-flex items-center gap-1 rounded-md bg-black/15 px-2 py-1 text-[11px]"
+                        >
+                          {att.isImage ? (
+                            <ImageIcon className="h-3 w-3" />
+                          ) : (
+                            <Paperclip className="h-3 w-3" />
+                          )}
+                          <span className="max-w-[160px] truncate">
+                            {att.name}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Bottom-right timestamp + double check */}
+                  <div className="mt-1.5 flex items-center justify-end gap-1 text-[10px] text-[var(--text-muted)] font-mono-num">
+                    <span>{formatClock(msg.createdAt)}</span>
+                    <CheckCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  </div>
+                </div>
+              </div>
+            );
+          }
+
+          const agent = msg.agentId ? CORE_AGENT_MAP[msg.agentId] : undefined;
+          const agentColor = agent?.colorVar ?? "var(--accent-primary)";
+          const agentName = agent?.displayName ?? msg.agentId ?? "Agent";
+          const agentInitials = agent?.initials ?? "AG";
+
+          return (
+            <div key={msg.id} className="flex items-start gap-2.5">
+              <div
+                style={{ backgroundColor: agentColor }}
+                className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white shadow-xs select-none"
+              >
+                {agentInitials}
+              </div>
+
+              <div className="max-w-[82%] min-w-[240px] rounded-2xl rounded-tl-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-xs">
+                {/* Colored Agent Name Header */}
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      style={{ color: agentColor }}
+                      className="text-xs font-bold"
+                    >
+                      {agentName}
+                    </span>
+                    {agent && (
+                      <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                        {agent.handle}
+                      </span>
+                    )}
+                  </div>
+                  {msg.isStreaming && (
+                    <span className="inline-flex items-center gap-1 text-[10px] text-[var(--accent-primary)]">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-primary)]" />
+                      mengetik...
+                    </span>
+                  )}
+                </div>
+
+                {/* Message content */}
+                <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--text-primary)]">
+                  {msg.content}
+                </p>
+
+                {/* Plan Approval Gate Card */}
+                {msg.planProposal && (
+                  <PlanApprovalCard
+                    plan={msg.planProposal}
+                    onDecide={(decision) =>
+                      onPlanDecision(msg.planProposal!.id, decision)
+                    }
+                  />
+                )}
+
+                {/* Terminal Execution Card */}
+                {msg.terminalExecution && (
+                  <TerminalExecutionCard
+                    exec={msg.terminalExecution}
+                    onDecide={(decision) =>
+                      onTerminalDecision(msg.terminalExecution!.id, decision)
+                    }
+                  />
+                )}
+
+                {/* File Diff Summary Card */}
+                {msg.fileDiffs && msg.fileDiffs.length > 0 && (
+                  <FileDiffCard diffs={msg.fileDiffs} />
+                )}
+
+                {/* Bottom-right timestamp */}
+                <div className="mt-1.5 flex justify-end text-[10px] text-[var(--text-muted)] font-mono-num">
+                  {formatClock(msg.createdAt)}
+                </div>
+              </div>
+            </div>
+          );
+        })
+      )}
+      <div ref={bottomRef} />
+    </div>
+  );
+};
