@@ -19,6 +19,27 @@ const coreAgents: { role: CoreAgentRole; handle: `@${string}`; name: string; col
   { role: "reviewer", handle: "@reviewer", name: "Reviewer", color: "var(--agent-reviewer)", summary: "Review kode & kualitas" },
 ];
 
+function extractProviderLabel(model: ModelProviderConfig): string {
+  const explicit = model.providerName?.trim();
+  if (explicit) return explicit;
+  try {
+    return new URL(model.baseUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    return model.baseUrl.trim() || "Provider";
+  }
+}
+
+function formatModelOptionLabel(model: ModelProviderConfig): string {
+  const providerLabel = extractProviderLabel(model);
+  const displayName = model.label.trim();
+  const modelId = model.modelId.trim();
+  const modelLabel =
+    !displayName || displayName.toLowerCase() === modelId.toLowerCase()
+      ? modelId
+      : `${displayName} (${modelId})`;
+  return `[${providerLabel}] ${modelLabel}`;
+}
+
 function makeDefaultAgents(): AgentProfileConfig[] {
   return coreAgents.map((agent) => ({
     id: agent.role,
@@ -58,6 +79,12 @@ export function AgentsPage() {
     ...coreAgents.map(({ role }) => agents.find((agent) => agent.role === role)).filter((agent): agent is AgentProfileConfig => Boolean(agent)),
     ...agents.filter((agent) => agent.role === "custom"),
   ], [agents]);
+
+  const sortedModels = useMemo(() => [...models].sort((a, b) => {
+    const providerCmp = extractProviderLabel(a).localeCompare(extractProviderLabel(b), "id-ID", { sensitivity: "base" });
+    if (providerCmp !== 0) return providerCmp;
+    return formatModelOptionLabel(a).localeCompare(formatModelOptionLabel(b), "id-ID", { sensitivity: "base" });
+  }), [models]);
 
   function updateAgent(id: string, patch: Partial<AgentProfileConfig>) {
     setAgents((current) => {
@@ -181,7 +208,7 @@ export function AgentsPage() {
                     updateAgent(agent.id, { modelConfigId: event.target.value, reasoningLevel: model?.supportedReasoning.includes(agent.reasoningLevel) ? agent.reasoningLevel : (model?.supportedReasoning[0] ?? "off") });
                   }}>
                     <option value="">Pilih model</option>
-                    {models.map((model) => <option value={model.id} key={model.id}>{model.label} · {model.modelId}</option>)}
+                    {sortedModels.map((model) => <option value={model.id} key={model.id}>{formatModelOptionLabel(model)}</option>)}
                   </select><ChevronDown size={14} /></span>
                 </label>
                 <label className="form-field">
