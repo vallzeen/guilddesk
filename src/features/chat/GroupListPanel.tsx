@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { PanelLeftClose, Plus } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { FolderOpen, PanelLeftClose, Plus } from "lucide-react";
 import type { ChatGroup } from "../../../shared/protocol";
 import { Button, Modal, Tooltip } from "../../components/ui";
 
@@ -27,6 +28,30 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
   if (collapsed) {
     return null;
   }
+
+  const pickDirectory = async (createImmediately: boolean) => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Pilih folder proyek untuk grup baru",
+      });
+      if (!selected || Array.isArray(selected)) return;
+      const derivedName =
+        selected.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() ||
+        "Grup Baru";
+      if (createImmediately) {
+        onCreateGroupFromFolder(derivedName, selected);
+      } else {
+        setDirectoryPath(selected);
+        if (!groupName.trim()) setGroupName(derivedName);
+      }
+    } catch {
+      if (createImmediately) {
+        setModalOpen(true);
+      }
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,7 +82,7 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
             <Button
               variant="primary"
               size="xs"
-              onClick={() => setModalOpen(true)}
+              onClick={() => void pickDirectory(true)}
               className="px-2"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -164,15 +189,27 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
             >
               Lokasi Direktori Lokal
             </label>
-            <input
-              id="new-group-path"
-              type="text"
-              required
-              value={directoryPath}
-              onChange={(e) => setDirectoryPath(e.target.value)}
-              placeholder="Contoh: D:/Projects/my-app"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] font-mono focus:border-[var(--accent-primary)] focus:outline-none"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                id="new-group-path"
+                type="text"
+                required
+                value={directoryPath}
+                onChange={(e) => setDirectoryPath(e.target.value)}
+                placeholder="Contoh: D:/Projects/my-app"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] font-mono focus:border-[var(--accent-primary)] focus:outline-none"
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => void pickDirectory(false)}
+                className="shrink-0"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                <span>Pilih</span>
+              </Button>
+            </div>
           </div>
           <div>
             <label

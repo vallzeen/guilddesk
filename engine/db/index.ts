@@ -25,6 +25,11 @@ class Repository<T extends { id: string }> {
     return item;
   }
 
+  delete(id: string): boolean {
+    const result = this.db.prepare(`DELETE FROM ${this.table} WHERE id = ?`).run(id);
+    return Number(result.changes) > 0;
+  }
+
   list(): T[] {
     return this.query();
   }

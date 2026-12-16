@@ -58,6 +58,12 @@ export class TurnManager {
     queue.active?.controller.abort();
   }
 
+  stopAll(): void {
+    for (const groupId of [...this.groups.keys()]) {
+      this.stop(groupId);
+    }
+  }
+
   isBusy(groupId: string): boolean {
     return Boolean(this.groups.get(groupId)?.active);
   }

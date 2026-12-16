@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClientWsEvent, EngineWsEvent } from "../../shared/protocol";
+import { ENGINE_WS_URL } from "./engineApi";
 
 export type WsConnectionStatus = "connecting" | "connected" | "disconnected";
 
@@ -9,7 +10,7 @@ export interface UseGuildSocketOptions {
 }
 
 export function useGuildSocket({
-  url = "ws://localhost:47821",
+  url = ENGINE_WS_URL,
   onEvent,
 }: UseGuildSocketOptions) {
   const [status, setStatus] = useState<WsConnectionStatus>("connecting");

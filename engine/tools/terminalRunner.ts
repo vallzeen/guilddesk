@@ -36,6 +36,74 @@ export class TerminalRunner {
     });
   }
 
+  executeImmediate(
+    cwd: string,
+    command: string,
+    options: {
+      signal?: AbortSignal;
+      onOutput?: (stream: 'stdout' | 'stderr', chunk: string) => void;
+    } = {},
+  ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+    if (!command.trim() || command.includes('\0')) throw new Error('Invalid terminal command.');
+    resolveSandboxPath({ directoryPath: cwd }, '.');
+    return new Promise((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      let stopped = false;
+
+      const child = spawn(command, {
+        cwd,
+        shell: true,
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const killTree = () => {
+        if (stopped) return;
+        stopped = true;
+        if (process.platform === 'win32' && child.pid) {
+          execFile('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, error => {
+            if (error) child.kill('SIGKILL');
+          });
+        } else if (child.pid) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            child.kill('SIGKILL');
+          }
+        } else {
+          child.kill('SIGKILL');
+        }
+      };
+
+      const onAbort = () => killTree();
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      if (options.signal?.aborted) killTree();
+
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        stdout = (stdout + chunk).slice(-128 * 1024);
+        options.onOutput?.('stdout', chunk);
+      });
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr = (stderr + chunk).slice(-128 * 1024);
+        options.onOutput?.('stderr', chunk);
+      });
+      child.once('error', error => {
+        const msg = `${error.message}\n`;
+        stderr = (stderr + msg).slice(-128 * 1024);
+        options.onOutput?.('stderr', msg);
+      });
+      child.once('close', code => {
+        if (settled) return;
+        settled = true;
+        options.signal?.removeEventListener('abort', onAbort);
+        resolve({ stdout, stderr, exitCode: stopped ? 1 : (code ?? 1) });
+      });
+    });
+  }
+
   decide(groupId: string, execId: string, decision: 'approve' | 'reject'): boolean {
     const job = this.jobs.get(execId);
     if (!job || job.group.id !== groupId || job.execution.status !== 'waiting_approval') return false;

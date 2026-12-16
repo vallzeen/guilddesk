@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Activity, CalendarDays, Coins, Download, Layers3, MessageSquareText, Sparkles } from "lucide-react";
 import type { AgentProfileConfig, ChatGroup, ModelProviderConfig, UsageFilterParams, UsageLogRecord } from "../../../shared/protocol";
+import { fetchAgents, fetchModels, fetchUsage } from "../../lib/engineApi";
 import { readStored } from "./storage";
 
 interface UsagePageProps {
@@ -20,11 +21,26 @@ function compactNumber(value: number): string {
 }
 
 export function UsagePage({ groups }: UsagePageProps) {
-  const [records] = useState<UsageLogRecord[]>(() => readStored("guilddesk.usage", []));
-  const [agents] = useState<AgentProfileConfig[]>(() => readStored("guilddesk.agents", []));
-  const [models] = useState<ModelProviderConfig[]>(() => readStored("guilddesk.models", []));
+  const [records, setRecords] = useState<UsageLogRecord[]>(() => readStored("guilddesk.usage", []));
+  const [agents, setAgents] = useState<AgentProfileConfig[]>(() => readStored("guilddesk.agents", []));
+  const [models, setModels] = useState<ModelProviderConfig[]>(() => readStored("guilddesk.models", []));
   const [range, setRange] = useState(makeDefaultRange);
   const [filters, setFilters] = useState<UsageFilterParams>({});
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([
+      fetchUsage({ startDate: range.startDate, endDate: range.endDate, ...filters }),
+      fetchAgents(),
+      fetchModels(),
+    ]).then(([remoteUsage, remoteAgents, remoteModels]) => {
+      if (!active) return;
+      if (remoteUsage) setRecords(remoteUsage);
+      if (remoteAgents) setAgents(remoteAgents);
+      if (remoteModels) setModels(remoteModels);
+    });
+    return () => { active = false; };
+  }, [range.startDate, range.endDate, filters.groupId, filters.agentId, filters.modelId]);
 
   const filtered = useMemo(() => records.filter((record) => {
     const date = record.createdAt.slice(0, 10);

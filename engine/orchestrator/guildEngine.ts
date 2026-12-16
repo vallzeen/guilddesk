@@ -106,8 +106,12 @@ export class GuildEngine {
           group.executionMode = event.mode;
           await this.repository.saveGroup(group);
         } else if (event.type === 'context:compact') {
-          // Kompaksi destruktif tidak diasumsikan tersedia pada kontrak repository.
-          throw new OrchestratorError('Context compaction requires an explicit repository adapter');
+          if (this.repository.compactContext) {
+            await this.repository.compactContext(event.groupId, event.agentId);
+          } else {
+            // Kompaksi destruktif tidak diasumsikan tersedia pada kontrak repository.
+            throw new OrchestratorError('Context compaction requires an explicit repository adapter');
+          }
         }
         checkAbort(signal);
         if (event.type === 'chat:send' || event.type === 'plan:decide') this.emit({ type: 'notify:sound', reason: 'agent_reply' });

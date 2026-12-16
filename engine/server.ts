@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -7,8 +8,12 @@ import type {
   ModelProviderConfig, NotificationSettings, UsageFilterParams,
 } from '../shared/protocol.js';
 import { openDatabase, type EngineDatabase } from './db/index.js';
-import { LocalBridge } from './orchestrator/localBridge.js';
+import { GuildEngine } from './orchestrator/guildEngine.ts';
+import { createSqliteRepositoryPort, createWorkspaceToolPort } from './orchestrator/ports.ts';
+import { TurnManager } from './orchestrator/turnManager.ts';
+import { ContextManager } from './tools/contextManager.js';
 import { resolveSandboxPath } from './tools/fsSandbox.js';
+import { TerminalRunner } from './tools/terminalRunner.js';
 
 const id = z.string().min(1).max(200);
 const createdAt = z.string().min(1);
@@ -118,6 +123,10 @@ async function rest(request: IncomingMessage, url: URL, db: EngineDatabase) {
   if (collection === 'groups' || collection === 'models' || collection === 'agents') {
     const [repository] = collectionMap[collection];
     if (method === 'GET') return itemId ? requireItem(repository.get(itemId)) : repository.list();
+    if (method === 'DELETE' && itemId) {
+      if (!repository.delete(itemId)) throw new HttpError(404, 'Resource not found.');
+      return { deleted: true, id: itemId };
+    }
     if ((method === 'POST' && !itemId) || (method === 'PUT' && itemId)) {
       const payload = await body(request);
       const identifier = id.parse(payload?.id);
@@ -159,10 +168,42 @@ export async function startServer(options: ServerOptions = {}) {
     else socket.send(payload);
   };
   const emit = (event: EngineWsEvent) => {
+    if (event.type === 'notify:sound') {
+      const settings = db.notifications.get();
+      if (
+        !settings.enabled ||
+        (event.reason === 'agent_reply' && !settings.notifyOnAgentReply) ||
+        (event.reason === 'approval_required' && !settings.notifyOnApprovalNeeded)
+      ) {
+        return;
+      }
+    }
     const payload = JSON.stringify(event);
     for (const socket of sockets.clients) send(socket, payload);
   };
-  const orchestrator = new LocalBridge(db, emit);
+  const turnManager = new TurnManager();
+  const contextManager = new ContextManager(db, emit);
+  const terminal = new TerminalRunner(emit);
+  const repository = createSqliteRepositoryPort(db, contextManager);
+  const tools = createWorkspaceToolPort({ db, terminal, contextManager });
+  const guildEngine = new GuildEngine({
+    repository,
+    tools,
+    emit,
+    turns: turnManager,
+  });
+  const warnGroup = (groupId: string, agentId: string, error: unknown) => {
+    const item = db.warnings.save({
+      id: randomUUID(),
+      groupId,
+      sourceAgentId: agentId,
+      severity: 'warning',
+      title: 'Engine',
+      description: error instanceof Error ? error.message : String(error),
+      createdAt: new Date().toISOString(),
+    });
+    emit({ type: 'telemetry:warning', item });
+  };
   const trusted = (request: IncomingMessage) => {
     const address = server.address();
     const actualPort = address && typeof address !== 'string' ? address.port : port;
@@ -184,7 +225,7 @@ export async function startServer(options: ServerOptions = {}) {
     }
     if (request.method === 'OPTIONS') {
       response.writeHead(204, {
-        'access-control-allow-methods': 'GET, POST, PUT, OPTIONS', 'access-control-allow-headers': 'content-type',
+        'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS', 'access-control-allow-headers': 'content-type',
       }).end();
       return;
     }
@@ -219,8 +260,8 @@ export async function startServer(options: ServerOptions = {}) {
         ws.close(1008, 'Invalid ClientWsEvent');
         return;
       }
-      const work = orchestrator.dispatch(event, reply => send(ws, JSON.stringify(reply))).catch(error => {
-        if ('groupId' in event && db.groups.get(event.groupId)) orchestrator.warn(event.groupId, 'lead', error);
+      const work = guildEngine.handle(event).catch(error => {
+        if ('groupId' in event && db.groups.get(event.groupId)) warnGroup(event.groupId, 'lead', error);
         else ws.close(1008, 'Engine event could not be processed');
       });
       operations.add(work);
@@ -243,14 +284,15 @@ export async function startServer(options: ServerOptions = {}) {
 
   let closing: Promise<void> | undefined;
   return {
-    server, db, orchestrator, emit,
+    server, db, guildEngine, turnManager, contextManager, terminal, emit,
     close() {
       return closing ??= (async () => {
         for (const socket of sockets.clients) socket.terminate();
         sockets.close();
         const closed = new Promise<void>((done, fail) => server.close(error => error ? fail(error) : done()));
         try {
-          await orchestrator.close();
+          turnManager.stopAll();
+          terminal.stop();
           await Promise.allSettled([...operations]);
           await closed;
         } finally {

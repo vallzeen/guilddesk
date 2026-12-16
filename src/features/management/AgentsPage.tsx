@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Bot, Check, ChevronDown, Plus, Upload, UserRound } from "lucide-react";
 import type { AgentProfileConfig, CoreAgentRole, ModelProviderConfig, ReasoningLevel } from "../../../shared/protocol";
+import { fetchAgents, fetchModels, upsertAgent } from "../../lib/engineApi";
 import { createId, readStored, writeStored } from "./storage";
 
 const coreAgents: { role: CoreAgentRole; handle: `@${string}`; name: string; color: string; summary: string }[] = [
@@ -29,9 +30,19 @@ function makeDefaultAgents(): AgentProfileConfig[] {
 
 export function AgentsPage() {
   const [agents, setAgents] = useState<AgentProfileConfig[]>(() => readStored("guilddesk.agents", makeDefaultAgents()));
-  const [models] = useState<ModelProviderConfig[]>(() => readStored("guilddesk.models", []));
+  const [models, setModels] = useState<ModelProviderConfig[]>(() => readStored("guilddesk.models", []));
   const [editing, setEditing] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([fetchAgents(), fetchModels()]).then(([remoteAgents, remoteModels]) => {
+      if (!active) return;
+      if (remoteAgents && remoteAgents.length > 0) setAgents(remoteAgents);
+      if (remoteModels && remoteModels.length > 0) setModels(remoteModels);
+    });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => writeStored("guilddesk.agents", agents), [agents]);
 
@@ -41,7 +52,12 @@ export function AgentsPage() {
   ], [agents]);
 
   function updateAgent(id: string, patch: Partial<AgentProfileConfig>) {
-    setAgents((current) => current.map((agent) => agent.id === id ? { ...agent, ...patch } : agent));
+    setAgents((current) => {
+      const next = current.map((agent) => agent.id === id ? { ...agent, ...patch } : agent);
+      const updated = next.find((agent) => agent.id === id);
+      if (updated) void upsertAgent(updated);
+      return next;
+    });
     setSaved(false);
   }
 
@@ -59,6 +75,7 @@ export function AgentsPage() {
       enabled: true,
     };
     setAgents((current) => [...current, custom]);
+    void upsertAgent(custom);
     setEditing(id);
   }
 

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Activity, Check, CircleAlert, Eye, EyeOff, KeyRound, Plus, RotateCw, Trash2, X } from "lucide-react";
 import type { ClientWsEvent, EngineWsEvent, ModelProviderConfig, ReasoningLevel } from "../../../shared/protocol";
+import { deleteModel, ENGINE_WS_URL, fetchModels, upsertModel } from "../../lib/engineApi";
 import { createId, readStored, writeStored } from "./storage";
 
 const levels: ReasoningLevel[] = ["off", "low", "medium", "high"];
@@ -62,11 +63,30 @@ function testModel(config: ModelProviderConfig, endpoint: string, onResult: (res
 
 export function ModelsPage() {
   const [models, setModels] = useState<ModelProviderConfig[]>(() => readStored("guilddesk.models", []));
-  const [engineUrl, setEngineUrl] = useState(() => readStored("guilddesk.engineUrl", "ws://127.0.0.1:8765"));
+  const [engineUrl, setEngineUrl] = useState<string>(() => {
+    const saved = readStored<string>("guilddesk.engineUrl", ENGINE_WS_URL);
+    return saved === "ws://127.0.0.1:8765" ? ENGINE_WS_URL : saved;
+  });
   const [editing, setEditing] = useState<ModelProviderConfig | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [testingId, setTestingId] = useState("");
   const [testError, setTestError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    void fetchModels().then((remote) => {
+      if (!active || !remote) return;
+      if (remote.length > 0) {
+        setModels(remote);
+      } else {
+        const local = readStored<ModelProviderConfig[]>("guilddesk.models", []);
+        for (const item of local) {
+          void upsertModel(item);
+        }
+      }
+    });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => writeStored("guilddesk.models", models), [models]);
   useEffect(() => writeStored("guilddesk.engineUrl", engineUrl), [engineUrl]);
@@ -77,9 +97,11 @@ export function ModelsPage() {
       setTestError("Label, Base URL, dan Model ID wajib diisi.");
       return;
     }
-    setModels((current) => current.some(({ id }) => id === editing.id)
-      ? current.map((model) => model.id === editing.id ? editing : model)
-      : [...current, editing]);
+    const modelToSave = editing;
+    setModels((current) => current.some(({ id }) => id === modelToSave.id)
+      ? current.map((model) => model.id === modelToSave.id ? modelToSave : model)
+      : [...current, modelToSave]);
+    void upsertModel(modelToSave);
     setEditing(null);
     setTestError("");
   }
@@ -88,9 +110,13 @@ export function ModelsPage() {
     setTestingId(model.id);
     setTestError("");
     testModel(model, engineUrl, (result) => {
-      setModels((current) => current.map((item) => item.id === model.id
-        ? { ...item, lastTestStatus: result.ok ? "ok" : "error", lastLatencyMs: result.latencyMs }
-        : item));
+      const updated: ModelProviderConfig = {
+        ...model,
+        lastTestStatus: result.ok ? "ok" : "error",
+        lastLatencyMs: result.latencyMs,
+      };
+      setModels((current) => current.map((item) => item.id === model.id ? updated : item));
+      void upsertModel(updated);
       setTestingId("");
       setTestError(result.error ?? "");
     });
@@ -118,7 +144,10 @@ export function ModelsPage() {
                 <div className="model-card-title"><div className="provider-label">{model.label}</div><h3>{model.modelId}</h3><p>{model.baseUrl}</p></div>
                 <div className={`connection-status ${model.lastTestStatus === "ok" ? "status-ok" : model.lastTestStatus === "error" ? "status-error" : ""}`}><span />{model.lastTestStatus === "ok" ? "Aktif" : model.lastTestStatus === "error" ? "Gagal" : "Belum diuji"}{model.lastLatencyMs !== undefined && model.lastTestStatus === "ok" && <small>{model.lastLatencyMs} ms</small>}</div>
                 <button className="icon-button" aria-label="Hapus model" onClick={() => {
-                  if (window.confirm(`Hapus konfigurasi ${model.label}?`)) setModels((current) => current.filter(({ id }) => id !== model.id));
+                  if (window.confirm(`Hapus konfigurasi ${model.label}?`)) {
+                    setModels((current) => current.filter(({ id }) => id !== model.id));
+                    void deleteModel(model.id);
+                  }
                 }}><Trash2 size={16} /></button>
               </div>
               <div className="model-metrics">

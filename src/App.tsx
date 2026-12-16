@@ -24,8 +24,20 @@ import {
 } from "./features/chat/constants";
 import { AgentsPage } from "./features/management/AgentsPage";
 import { ModelsPage } from "./features/management/ModelsPage";
-import { NotificationsPage } from "./features/management/NotificationsPage";
+import {
+  DEFAULT_NOTIFICATION_SETTINGS,
+  NotificationsPage,
+  playNotification,
+} from "./features/management/NotificationsPage";
+import { readStored } from "./features/management/storage";
 import { UsagePage } from "./features/management/UsagePage";
+import {
+  ENGINE_WS_URL,
+  fetchGroupMessages,
+  fetchGroups,
+  fetchGroupWarnings,
+  upsertGroup,
+} from "./lib/engineApi";
 import { useGuildSocket } from "./lib/useGuildSocket";
 import "./App.css";
 
@@ -213,17 +225,74 @@ export function App() {
         }
 
         case "model:test_result":
-        case "notify:sound":
           break;
+
+        case "notify:sound": {
+          const settings = readStored(
+            "guilddesk.notifications",
+            DEFAULT_NOTIFICATION_SETTINGS,
+          );
+          if (!settings.enabled) break;
+          if (
+            (event.reason === "agent_reply" && settings.notifyOnAgentReply) ||
+            (event.reason === "approval_required" &&
+              settings.notifyOnApprovalNeeded)
+          ) {
+            playNotification(settings);
+          }
+          break;
+        }
       }
     },
     [activeGroupId],
   );
 
   const { status: wsStatus, sendEvent } = useGuildSocket({
-    url: "ws://localhost:47821",
+    url: ENGINE_WS_URL,
     onEvent: handleEngineEvent,
   });
+
+  useEffect(() => {
+    let active = true;
+    void fetchGroups().then((remoteGroups) => {
+      if (!active || !remoteGroups || remoteGroups.length === 0) return;
+      setGroups(remoteGroups);
+      setActiveGroupId((current) =>
+        remoteGroups.some((g) => g.id === current)
+          ? current
+          : remoteGroups[0].id,
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [wsStatus]);
+
+  useEffect(() => {
+    if (!activeGroupId) return;
+    let active = true;
+    void Promise.all([
+      fetchGroupMessages(activeGroupId),
+      fetchGroupWarnings(activeGroupId),
+    ]).then(([remoteMessages, remoteWarnings]) => {
+      if (!active) return;
+      if (remoteMessages && remoteMessages.length > 0) {
+        setMessagesByGroup((prev) => ({
+          ...prev,
+          [activeGroupId]: remoteMessages,
+        }));
+      }
+      if (remoteWarnings && remoteWarnings.length > 0) {
+        setWarningsByGroup((prev) => ({
+          ...prev,
+          [activeGroupId]: remoteWarnings,
+        }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeGroupId, wsStatus]);
 
   const activeGroup = useMemo(
     () => groups.find((g) => g.id === activeGroupId) ?? groups[0],
@@ -267,6 +336,7 @@ export function App() {
 
     setGroups((prev) => [newGroup, ...prev]);
     setActiveGroupId(newId);
+    void upsertGroup(newGroup);
     setMessagesByGroup((prev) => ({
       ...prev,
       [newId]: [

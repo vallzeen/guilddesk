@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Bell, Check, Music2, Play, Upload, Volume2, VolumeX } from "lucide-react";
 import type { NotificationSettings } from "../../../shared/protocol";
+import { fetchNotifications, saveNotifications } from "../../lib/engineApi";
 import { readStored, writeStored } from "./storage";
 
-const initialSettings: NotificationSettings = {
+export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   enabled: true,
   soundPreset: "chime",
   volume: 65,
@@ -50,12 +51,24 @@ export function playNotification(settings: NotificationSettings, customUrl?: str
 
 export function NotificationsPage() {
   const [settings, setSettings] = useState<NotificationSettings>(
-    () => readStored("guilddesk.notifications", initialSettings),
+    () => readStored("guilddesk.notifications", DEFAULT_NOTIFICATION_SETTINGS),
   );
   const [customUrl, setCustomUrl] = useState("");
   const [customName, setCustomName] = useState(settings.customAudioPath?.split(/[\\/]/).pop() ?? "");
   const [saved, setSaved] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchNotifications().then((remote) => {
+      if (!active || !remote) return;
+      setSettings(remote);
+      if (remote.customAudioPath) {
+        setCustomName(remote.customAudioPath.split(/[\\/]/).pop() ?? "");
+      }
+    });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     writeStored("guilddesk.notifications", settings);
@@ -66,7 +79,11 @@ export function NotificationsPage() {
   }, [customUrl]);
 
   function update<K extends keyof NotificationSettings>(key: K, value: NotificationSettings[K]) {
-    setSettings((current) => ({ ...current, [key]: value }));
+    setSettings((current) => {
+      const next = { ...current, [key]: value };
+      void saveNotifications(next);
+      return next;
+    });
     setSaved(false);
   }
 
