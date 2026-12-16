@@ -1,0 +1,169 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { OpenAiStreamer, completionUrl } from './openAiStream.ts';
+import type { ModelRequest } from './ports.ts';
+
+export function request(): ModelRequest {
+  return {
+    model: { id: 'm', label: 'Test', baseUrl: 'https://example.invalid/v1', apiKey: 'PRIVATE', modelId: 'demo', supportedReasoning: ['off', 'low', 'medium', 'high'], contextWindow: 1000 },
+    agent: { id: 'p', role: 'product', handle: 'product', displayName: 'Product', accentColor: '', systemPrompt: '', modelConfigId: 'm', reasoningLevel: 'high', enabled: true },
+    messages: [{ role: 'user', content: 'hello' }], functions: [], signal: new AbortController().signal,
+  };
+}
+
+const event = (value: unknown) => `data: ${JSON.stringify(value)}\r\n\r\n`;
+const chunk = (delta: unknown, finish_reason: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason }] });
+
+test('URL origin, /v1, endpoint lengkap tidak digandakan', () => {
+  for (const base of ['https://host', 'https://host/v1/', 'https://host/v1/chat/completions']) {
+    assert.equal(completionUrl(base), 'https://host/v1/chat/completions');
+  }
+});
+
+test('SSE arbitrary UTF8/CRLF/multiline, fragmented tool calls dan final usage', async () => {
+  let body: Record<string, unknown> = {};
+  const stream = event(chunk({ content: 'Halo 🌏' }))
+    + event(chunk({ tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'read_', arguments: '{"pa' } }] }))
+    + event(chunk({ tool_calls: [{ index: 0, function: { name: 'file', arguments: 'th":"a"}' } }] }, 'tool_calls'))
+    + 'data: {"choices":[],\r\ndata: "usage":{"prompt_tokens":12,"completion_tokens":4,"completion_tokens_details":{"reasoning_tokens":2}}}\r\n\r\n'
+    + 'data: [DONE]\r\n\r\n';
+  const bytes = new TextEncoder().encode(stream);
+  const client = new OpenAiStreamer(async (_url, init) => {
+    body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer PRIVATE');
+    return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    } }));
+  });
+  let text = '';
+  const reply = await client.complete(request(), (delta) => { text += delta; });
+  assert.equal(text, 'Halo 🌏');
+  assert.deepEqual(reply.toolCalls, [{ id: 'c1', name: 'read_file', arguments: '{"path":"a"}' }]);
+  assert.deepEqual(reply.usage, { promptTokens: 12, completionTokens: 4, reasoningTokens: 2 });
+  assert.equal(body.reasoning_effort, 'high');
+  assert.equal(body.stream, true);
+});
+
+test('abort cancels reader segera meskipun fetch stub mengabaikan signal', async () => {
+  const controller = new AbortController();
+  let cancelled = false;
+  let opened!: () => void;
+  const ready = new Promise<void>((resolve) => { opened = resolve; });
+  const client = new OpenAiStreamer(async () => new Response(new ReadableStream({
+    start() { opened(); }, cancel() { cancelled = true; },
+  })));
+  const pending = client.complete({ ...request(), signal: controller.signal }, () => {});
+  const rejected = assert.rejects(pending, /abort|stop/i);
+  await ready;
+  controller.abort();
+  await rejected;
+  assert.equal(cancelled, true);
+});
+
+test('truncated, malformed, provider errors dan finish length/filter gagal tanpa bocor rahasia', async () => {
+  const cases = [
+    event(chunk({ content: 'partial' })),
+    'data: {bad}\n\n',
+    event({ error: { message: 'PRIVATE provider secret' } }),
+    event(chunk({}, 'length')) + 'data: [DONE]\n\n',
+    event(chunk({}, 'content_filter')) + 'data: [DONE]\n\n',
+    event({ choices: [{ delta: { content: 42 }, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n',
+  ];
+  for (const value of cases) {
+    const client = new OpenAiStreamer(async () => new Response(value));
+    await assert.rejects(client.complete(request(), () => {}), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.doesNotMatch(error.message, /PRIVATE|provider secret/);
+      return true;
+    });
+  }
+});
+
+test('reasoning off -> none, level lain exact, unsupported level tidak dikirim', async () => {
+  const sent: unknown[] = [];
+  const client = new OpenAiStreamer(async (_url, init) => {
+    sent.push((JSON.parse(String(init?.body)) as Record<string, unknown>).reasoning_effort);
+    return new Response(event(chunk({ content: 'ok' }, 'stop')) + 'data: [DONE]\n\n');
+  });
+  for (const level of ['off', 'low', 'medium', 'high'] as const) {
+    const input = request();
+    input.agent.reasoningLevel = level;
+    await client.complete(input, () => {});
+  }
+  assert.deepEqual(sent, ['none', 'low', 'medium', 'high']);
+  const input = request();
+  input.model.supportedReasoning = ['off'];
+  await assert.rejects(client.complete(input, () => {}), /unsupported/);
+  assert.equal(sent.length, 4);
+});
+
+test('abort menolak segera ketika fetch dan cancel promise mengabaikan abort', async () => {
+  const controller = new AbortController();
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  const client = new OpenAiStreamer(async () => new Response(new ReadableStream({
+    pull() { open(); }, cancel() { return new Promise<void>(() => {}); },
+  }, { highWaterMark: 0 })));
+  const input = { ...request(), signal: controller.signal };
+  const pending = client.complete(input, () => {});
+  const rejection = assert.rejects(pending, /abort|stop/i);
+  await opened;
+  controller.abort();
+  // Deadline adalah assertion agar regresi tidak membuat seluruh suite menggantung.
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([rejection, new Promise<never>((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error('abort did not settle promptly')), 1000);
+    })]);
+  } finally { clearTimeout(timeout); }
+});
+
+test('abort saat menunggu response fetch yang belum resolve', async () => {
+  const controller = new AbortController();
+  let respond!: (response: Response) => void;
+  const client = new OpenAiStreamer(async () => new Promise<Response>((resolve) => { respond = resolve; }));
+  const pending = client.complete({ ...request(), signal: controller.signal }, () => {});
+  const rejection = assert.rejects(pending, /abort|stop/i);
+  controller.abort();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([rejection, new Promise<never>((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error('fetch abort did not settle promptly')), 1000);
+    })]);
+  } finally {
+    clearTimeout(timeout);
+    respond(new Response(''));
+    await rejection;
+  }
+});
+
+for (const status of [200, 503]) {
+  test(`abort saat cleanup body HTTP ${status} menunggu cancel yang belum settle`, async () => {
+    const controller = new AbortController();
+    let cancelled!: () => void;
+    const cancelling = new Promise<void>((resolve) => { cancelled = resolve; });
+    let finishCancel!: () => void;
+    const cancellation = new Promise<void>((resolve) => { finishCancel = resolve; });
+    const client = new OpenAiStreamer(async () => new Response(new ReadableStream<Uint8Array>({
+      start(stream) {
+        if (status === 200) stream.enqueue(new TextEncoder().encode(event(chunk({ content: 'done' }, 'stop')) + 'data: [DONE]\n\n'));
+      },
+      cancel() { cancelled(); return cancellation; },
+    }), { status }));
+    const pending = client.complete({ ...request(), signal: controller.signal }, () => {});
+    const rejected = assert.rejects(pending, /abort|stop/i);
+    await cancelling;
+    controller.abort();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([rejected, new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error('cleanup abort did not settle promptly')), 1000);
+      })]);
+    } finally {
+      clearTimeout(timeout);
+      finishCancel();
+      await rejected.catch(() => {});
+    }
+  });
+}
