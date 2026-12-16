@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { BarChart3, Bell, Bot, Cpu, Radio } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Radio } from "lucide-react";
 import type {
   AgentActivityLog,
   AgentContextTelemetry,
@@ -12,7 +12,6 @@ import type {
   WarningNoteItem,
 } from "../shared/protocol";
 import { NavigationRail, type ThemeMode } from "./components/NavigationRail";
-import { Badge } from "./components/ui";
 import { ChatWorkspace } from "./features/chat/ChatWorkspace";
 import {
   GROUP_GRADIENTS,
@@ -23,7 +22,12 @@ import {
   INITIAL_WARNINGS,
   computeInitials,
 } from "./features/chat/constants";
+import { AgentsPage } from "./features/management/AgentsPage";
+import { ModelsPage } from "./features/management/ModelsPage";
+import { NotificationsPage } from "./features/management/NotificationsPage";
+import { UsagePage } from "./features/management/UsagePage";
 import { useGuildSocket } from "./lib/useGuildSocket";
+import "./App.css";
 
 const THEME_STORAGE_KEY = "guilddesk-theme";
 
@@ -37,37 +41,29 @@ function getInitialTheme(): ThemeMode {
   return "dark";
 }
 
-const MANAGEMENT_PLACEHOLDERS: Record<
+const PAGE_META: Record<
   Exclude<NavPage, "chat">,
-  {
-    title: string;
-    description: string;
-    icon: React.ComponentType<{ className?: string }>;
-  }
+  { title: string; description: string }
 > = {
   notifications: {
-    title: "Pengaturan Notifikasi",
+    title: "Notifikasi",
     description:
-      "Kelola suara notifikasi, volume, dan pemicu peringatan saat agent membalas atau membutuhkan persetujuan.",
-    icon: Bell,
+      "Atur kapan dan bagaimana GuildDesk memberi tahu Anda saat agent membalas atau membutuhkan persetujuan.",
   },
   agents: {
-    title: "Manajemen Agent",
+    title: "Agent",
     description:
-      "Konfigurasi profil 7 core agents, custom agents, system prompt, warna identitas, dan tingkat reasoning.",
-    icon: Bot,
+      "Konfigurasikan peran, model, warna identitas, dan perilaku 7 core agents serta custom agents.",
   },
   models: {
-    title: "Provider & Model AI",
+    title: "Model",
     description:
-      "Atur endpoint API, kunci akses, batas RPM/TPM, ukuran context window, dan pengujian latensi model.",
-    icon: Cpu,
+      "Kelola provider, endpoint API, batas RPM/TPM, dan konfigurasi model AI.",
   },
   usage: {
-    title: "Log Usage & Biaya",
+    title: "Log Usage",
     description:
-      "Pantau riwayat pemakaian token prompt, completion, reasoning, dan estimasi biaya lintas grup & agent.",
-    icon: BarChart3,
+      "Pantau penggunaan token prompt, completion, reasoning, dan estimasi biaya.",
   },
 };
 
@@ -507,43 +503,47 @@ export function App() {
           onCompactContext={handleCompactContext}
         />
       ) : (
-        (() => {
-          const meta = MANAGEMENT_PLACEHOLDERS[activePage];
-          const Icon = meta.icon;
-          return (
-            <main className="flex flex-1 flex-col items-center justify-center bg-[var(--bg-canvas)] p-8">
-              <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 text-center shadow-sm">
-                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]">
-                  <Icon className="h-6 w-6" />
-                </div>
-                <h1 className="mt-4 text-base font-bold text-[var(--text-primary)]">
-                  {meta.title}
-                </h1>
-                <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-muted)]">
-                  {meta.description}
-                </p>
-                <div className="mt-4 flex items-center justify-center gap-2">
-                  <Badge variant="outline">
-                    Siap diintegrasikan dari branch feat/ui-management-pages
-                  </Badge>
-                </div>
-                <div className="mt-4 flex items-center justify-center gap-1.5 text-[11px] font-mono text-[var(--text-muted)]">
-                  <Radio
-                    className={[
-                      "h-3.5 w-3.5",
-                      wsStatus === "connected"
-                        ? "text-[var(--status-success)]"
-                        : wsStatus === "connecting"
-                          ? "text-[var(--status-warning)]"
-                          : "text-[var(--text-muted)]",
-                    ].join(" ")}
-                  />
-                  <span>ws://localhost:47821 ({wsStatus})</span>
-                </div>
+        <main className="main-panel flex-1 overflow-y-auto">
+          <header className="topbar">
+            <div className="breadcrumbs">
+              <span>Workspace</span>
+              <span className="crumb-slash">/</span>
+              <strong>{PAGE_META[activePage].title}</strong>
+            </div>
+            <div className="topbar-actions">
+              <span className="local-badge">
+                <Radio
+                  className={[
+                    "h-3.5 w-3.5",
+                    wsStatus === "connected"
+                      ? "text-[var(--status-success)]"
+                      : wsStatus === "connecting"
+                        ? "text-[var(--status-warning)]"
+                        : "text-[var(--text-muted)]",
+                  ].join(" ")}
+                />
+                <span>Engine ({wsStatus})</span>
+              </span>
+            </div>
+          </header>
+
+          <section className="page-content">
+            <div className="page-heading">
+              <div>
+                <div className="eyebrow">PREFERENSI WORKSPACE</div>
+                <h1>{PAGE_META[activePage].title}</h1>
+                <p>{PAGE_META[activePage].description}</p>
               </div>
-            </main>
-          );
-        })()
+              <div className="page-heading-meta">
+                <span className="heading-dot" /> Perubahan tersimpan otomatis
+              </div>
+            </div>
+            {activePage === "notifications" && <NotificationsPage />}
+            {activePage === "agents" && <AgentsPage />}
+            {activePage === "models" && <ModelsPage />}
+            {activePage === "usage" && <UsagePage groups={groups} />}
+          </section>
+        </main>
       )}
     </div>
   );

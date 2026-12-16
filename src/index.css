@@ -7,11 +7,20 @@
 }
 
 @layer base {
+  :root {
+    font-family: var(--font-sans);
+    color: var(--text-primary);
+    background: var(--bg-canvas);
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+  }
+
   html,
   body,
   #root {
     height: 100%;
     width: 100%;
+    min-width: 360px;
     margin: 0;
     padding: 0;
     overflow: hidden;
