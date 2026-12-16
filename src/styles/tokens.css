@@ -1,5 +1,8 @@
 :root,
 [data-theme="dark"] {
+  color-scheme: dark;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
   --bg-canvas: #0d0c14;
   --bg-surface: #13111c;
   --bg-elevated: #1b1829;
@@ -28,6 +31,9 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
   --bg-canvas: #f8fafc;
   --bg-surface: #ffffff;
   --bg-elevated: #f1f5f9;
@@ -39,4 +45,7 @@
   --text-muted: #475569;
   --terminal-bg: #1e293b;
   --terminal-text: #f8fafc;
+  --status-success: #059669;
+  --status-warning: #b45309;
+  --status-danger: #dc2626;
 }

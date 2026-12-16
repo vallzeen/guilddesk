@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "tauri-app",
+  "productName": "GuildDesk",
   "version": "0.1.0",
   "identifier": "com.guilddesk.app",
   "build": {
@@ -12,9 +12,12 @@
   "app": {
     "windows": [
       {
-        "title": "tauri-app",
-        "width": 800,
-        "height": 600
+        "label": "main",
+        "title": "GuildDesk — Multi-Agent Workspace",
+        "width": 1360,
+        "height": 840,
+        "minWidth": 1200,
+        "minHeight": 720
       }
     ],
     "security": {
