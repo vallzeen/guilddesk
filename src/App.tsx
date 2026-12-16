@@ -143,6 +143,17 @@ export function App() {
           break;
         }
 
+        case "message:delete": {
+          setMessagesByGroup((prev) => {
+            const list = prev[event.groupId] ?? [];
+            return {
+              ...prev,
+              [event.groupId]: list.filter((m) => m.id !== event.messageId),
+            };
+          });
+          break;
+        }
+
         case "message:chunk": {
           setMessagesByGroup((prev) => {
             const list = prev[event.groupId] ?? [];
@@ -383,8 +394,9 @@ export function App() {
       hour12: false,
     });
 
+    const clientMessageId = crypto.randomUUID();
     const userMsg: ChatMessage = {
-      id: `user-${Date.now()}`,
+      id: clientMessageId,
       groupId: activeGroup.id,
       senderType: "user",
       content,
@@ -414,6 +426,7 @@ export function App() {
     sendEvent({
       type: "chat:send",
       groupId: activeGroup.id,
+      clientMessageId,
       content,
       mentions,
       attachments,

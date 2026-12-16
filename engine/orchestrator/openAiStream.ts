@@ -10,9 +10,17 @@ export class ProviderStreamError extends Error {
   }
 }
 
+function httpErrorMessage(status: number): string {
+  if (status === 429) return 'HTTP 429 Rate Limit';
+  if (status === 401 || status === 403) return `HTTP ${status} Unauthorized`;
+  if (status === 404) return 'HTTP 404 Endpoint Not Found';
+  if (status === 502 || status === 503 || status === 504) return `HTTP ${status} Upstream Unavailable`;
+  return `HTTP ${status} Model request failed`;
+}
+
 class HttpStatusError extends ProviderStreamError {
-  constructor(message: string, readonly status: number) {
-    super(message);
+  constructor(readonly status: number) {
+    super(httpErrorMessage(status));
     this.name = 'HttpStatusError';
   }
 }
@@ -536,7 +544,7 @@ export class OpenAiStreamer implements ModelPort {
       }), signal);
       if (!response.ok || !response.body) {
         if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
-        throw new HttpStatusError('Model request failed', response.status);
+        throw new HttpStatusError(response.status);
       }
       reader = response.body.getReader();
       if (signal.aborted) { cancel(); throw abortError(); }
@@ -713,7 +721,7 @@ export class OpenAiStreamer implements ModelPort {
 
       if (!response.ok || !response.body) {
         if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
-        throw new HttpStatusError('Model request failed', response.status);
+        throw new HttpStatusError(response.status);
       }
 
       const reply: ModelReply = { content: '', toolCalls: [] };

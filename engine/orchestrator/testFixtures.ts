@@ -26,6 +26,7 @@ export class MemoryRepository implements RepositoryPort {
   async saveGroup(group: ChatGroup) { this.groups.set(group.id, structuredClone(group)); }
   async listMessages(groupId: string) { return structuredClone([...this.messages.values()].filter((message) => message.groupId === groupId)); }
   async saveMessage(message: ChatMessage) { this.messages.set(message.id, structuredClone(message)); }
+  async deleteMessage(_groupId: string, messageId: string) { this.messages.delete(messageId); }
   async listAgents() { return structuredClone(this.agents); }
   async listModels() { return structuredClone(this.models); }
   async saveWarning(item: WarningNoteItem) { this.warningItems.push(structuredClone(item)); }

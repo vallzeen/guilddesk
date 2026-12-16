@@ -177,7 +177,7 @@ export interface UsageFilterParams {
 }
 
 export type ClientWsEvent =
-  | { type: 'chat:send'; groupId: string; content: string; mentions: string[]; attachments: AttachmentItem[] }
+  | { type: 'chat:send'; groupId: string; clientMessageId?: string; content: string; mentions: string[]; attachments: AttachmentItem[] }
   | { type: 'chat:stop'; groupId: string }
   | { type: 'plan:decide'; groupId: string; planId: string; decision: 'approve' | 'revise'; note?: string }
   | { type: 'terminal:decide'; groupId: string; execId: string; decision: 'approve' | 'reject' }
@@ -187,6 +187,7 @@ export type ClientWsEvent =
 
 export type EngineWsEvent =
   | { type: 'message:upsert'; message: ChatMessage }
+  | { type: 'message:delete'; groupId: string; messageId: string }
   | { type: 'message:chunk'; groupId: string; messageId: string; delta: string }
   | { type: 'terminal:output'; groupId: string; execId: string; stream: 'stdout' | 'stderr'; chunk: string }
   | { type: 'telemetry:context'; groupId: string; items: AgentContextTelemetry[] }

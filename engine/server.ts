@@ -59,7 +59,7 @@ const usageFilter = z.object({
   startDate: createdAt.optional(), endDate: createdAt.optional(), groupId: id.optional(), agentId: id.optional(), modelId: id.optional(),
 }) satisfies z.ZodType<UsageFilterParams>;
 const clientEvent = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('chat:send'), groupId: id, content: z.string().max(256 * 1024),
+  z.object({ type: z.literal('chat:send'), groupId: id, clientMessageId: id.optional(), content: z.string().max(256 * 1024),
     mentions: z.array(z.string()).max(32), attachments: z.array(attachmentSchema).max(8) })
     .refine(event => event.content.trim() || event.attachments.length, 'Message or attachment required.'),
   z.object({ type: z.literal('chat:stop'), groupId: id }),

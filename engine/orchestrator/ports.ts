@@ -16,6 +16,7 @@ export interface RepositoryPort {
   saveGroup(group: ChatGroup): Promise<void>;
   listMessages(groupId: string): Promise<ChatMessage[]>;
   saveMessage(message: ChatMessage): Promise<void>;
+  deleteMessage?(groupId: string, messageId: string): Promise<void>;
   listAgents(): Promise<AgentProfileConfig[]>;
   listModels(): Promise<ModelProviderConfig[]>;
   saveWarning(warning: WarningNoteItem): Promise<void>;
@@ -108,6 +109,9 @@ export function createSqliteRepositoryPort(
     },
     async saveMessage(message: ChatMessage) {
       db.messages.save(structuredClone(message));
+    },
+    async deleteMessage(_groupId: string, messageId: string) {
+      db.messages.delete(messageId);
     },
     async listAgents() {
       return structuredClone(db.agents.list());

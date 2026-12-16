@@ -28,6 +28,26 @@ interface GroupQueue {
 /** Lock tetap dimiliki sampai work benar-benar settles, termasuk sesudah abort. */
 export class TurnManager {
   private groups = new Map<string, GroupQueue>();
+  private toolLocks = new Map<string, Promise<void>>();
+
+  async runTool<T>(groupId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.toolLocks.get(groupId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current, () => current);
+    this.toolLocks.set(groupId, chained);
+    await previous.catch(() => {});
+    try {
+      return await work();
+    } finally {
+      release();
+      if (this.toolLocks.get(groupId) === chained) {
+        this.toolLocks.delete(groupId);
+      }
+    }
+  }
 
   run<T>(groupId: string, work: (context: TurnContext) => Promise<T>): Promise<T> {
     let queue = this.groups.get(groupId);

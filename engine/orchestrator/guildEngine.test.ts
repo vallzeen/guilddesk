@@ -275,3 +275,56 @@ test('flag approved tidak menaikkan phase jika proposal terkini masih pending', 
   assert.equal(f.tools.requests.filter((item) => item.request.name === 'write_file').length, 0);
   assert.equal((await f.repository.listMessages('g')).filter((message) => message.planProposal).length, 1);
 });
+
+
+test('@all preserves clientMessageId, streams concurrently with per-agent error isolation, strips [agent] prefix, and deletes empty bubbles', async () => {
+  const f = fixtures();
+  const events: EngineWsEvent[] = [];
+  const { ProviderStreamError } = await import('./openAiStream.ts');
+  const model = {
+    async complete(req: import('./ports.ts').ModelRequest, onDelta: (delta: string) => void) {
+      if (req.agent.role === 'security') {
+        throw new ProviderStreamError('HTTP 429 Rate Limit');
+      }
+      if (req.agent.role === 'reviewer') {
+        return { content: '   ', toolCalls: [] };
+      }
+      const raw = `[${req.agent.role}] Halo dari ${req.agent.role}`;
+      onDelta(raw.slice(0, 6));
+      onDelta(raw.slice(6));
+      return { content: raw, toolCalls: [] };
+    },
+  };
+  const engine = new GuildEngine({
+    repository: f.repository,
+    tools: f.tools,
+    model,
+    emit: (event) => events.push(event),
+  });
+
+  await engine.handle({
+    type: 'chat:send',
+    groupId: 'g',
+    clientMessageId: 'client-msg-123',
+    content: '@all halo semua',
+    mentions: ['@all'],
+    attachments: [],
+  });
+
+  const messages = await f.repository.listMessages('g');
+  assert.equal(messages[0]?.id, 'client-msg-123');
+  assert.equal(messages.filter((m) => m.senderType === 'user').length, 1);
+
+  const leadMsg = messages.find((m) => m.agentId === 'lead');
+  assert.equal(leadMsg?.content, 'Halo dari lead');
+
+  const securityMsg = messages.find((m) => m.agentId === 'security');
+  assert.match(securityMsg?.content ?? '', /Gagal merespons: HTTP 429 Rate Limit/);
+
+  assert.ok(events.some((ev) => ev.type === 'message:delete'));
+  const chunkText = events
+    .filter((ev): ev is Extract<EngineWsEvent, { type: 'message:chunk' }> => ev.type === 'message:chunk')
+    .map((ev) => ev.delta)
+    .join('');
+  assert.doesNotMatch(chunkText, /^\[lead\]/);
+});

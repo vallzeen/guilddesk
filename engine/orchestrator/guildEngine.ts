@@ -5,7 +5,7 @@ import type {
 } from '../../shared/protocol.ts';
 import type { ModelMessage, ModelPort, RepositoryPort, ToolPort, ToolRequest, ToolResult } from './ports.ts';
 import { isRecord } from './ports.ts';
-import { OpenAiStreamer } from './openAiStream.ts';
+import { OpenAiStreamer, ProviderStreamError } from './openAiStream.ts';
 import { abortError, checkAbort, TurnManager } from './turnManager.ts';
 import { argumentsObject, CANONICAL_ROLES, functionsFor, groupDirectory, OrchestratorError, parseTool, scopedPath, text, toolAllowed } from './toolPolicy.ts';
 import type { Phase } from './toolPolicy.ts';
@@ -56,8 +56,35 @@ export function routeMentions(content: string, mentions: string[], agents: Agent
   return result;
 }
 
+const AGENT_PREFIX_REGEX = /^\[(lead|product|research|frontend|coder|security|reviewer)\]\s*/i;
+
+export function stripAgentPrefix(text: string): string {
+  return text.replace(AGENT_PREFIX_REGEX, '');
+}
+
+function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(abortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function safeError(error: unknown): string {
-  return error instanceof OrchestratorError ? error.message : 'Operation failed; check the local adapter configuration.';
+  if (error instanceof OrchestratorError) return error.message;
+  if (error instanceof ProviderStreamError) return `Gagal merespons: ${error.message}`;
+  return 'Operation failed; check the local adapter configuration.';
 }
 
 export class GuildEngine {
@@ -189,7 +216,13 @@ export class GuildEngine {
     group.lastMessagePreview = event.content.slice(0, 160);
     group.lastMessageAt = new Date().toISOString();
     await this.repository.saveGroup(group);
-    const user: ChatMessage = { ...this.message(group.id, event.content), senderType: 'user', mentions: event.mentions, attachments: event.attachments };
+    const user: ChatMessage = {
+      ...this.message(group.id, event.content),
+      ...(event.clientMessageId ? { id: event.clientMessageId } : {}),
+      senderType: 'user',
+      mentions: event.mentions,
+      attachments: event.attachments,
+    };
     await this.upsert(user);
     const agents = await this.repository.listAgents();
     const selected = routeMentions(event.content, event.mentions, agents);
@@ -198,6 +231,38 @@ export class GuildEngine {
       if (await this.approved(flow)) await this.execute(flow);
       else await this.plan(flow, 'Diskusikan permintaan terbaru dengan pengguna. Lead mengarahkan product; jangan mulai implementasi.');
     } else {
+      const isApproved = await this.approved(flow);
+      const hasExecutionBuilders = isApproved && selected.some((item) => ['frontend', 'coder'].includes(item.role));
+
+      if (selected.length > 1 && !hasExecutionBuilders) {
+        const staggerMs = 150;
+        await Promise.allSettled(
+          selected.map(async (agent, index) => {
+            try {
+              if (index > 0) await delayWithAbort(index * staggerMs, flow.signal);
+              checkAbort(flow.signal);
+              await this.runAgent(
+                flow,
+                agent,
+                'planning',
+                'Tanggapi mention pengguna secara read-only. Product boleh mengusulkan plan baru; handoff teks bukan izin eksekusi.',
+              );
+            } catch (error) {
+              if (flow.signal.aborted) return;
+              const reason = safeError(error);
+              const errMsg = this.message(
+                flow.groupId,
+                reason.startsWith('Gagal merespons:') ? reason : `Gagal merespons: ${reason}`,
+                agent,
+              );
+              await this.upsert(errMsg);
+            }
+          }),
+        );
+        checkAbort(flow.signal);
+        return;
+      }
+
       const workers: AgentProfileConfig[] = [];
       for (const agent of selected) {
         const execution = ['frontend', 'coder'].includes(agent.role) && await this.approved(flow);
@@ -264,18 +329,56 @@ export class GuildEngine {
         message.isStreaming = true;
         await this.upsert(message);
         let response;
+        let prefixResolved = false;
+        let prefixBuffer = '';
+        let threwError = false;
         try {
           response = await this.model.complete({ model, agent, messages, functions: functionsFor(agent.role, phase), signal: flow.signal }, (delta) => {
             if (flow.signal.aborted || !message.isStreaming) return;
+            if (!prefixResolved) {
+              prefixBuffer += delta;
+              if (prefixBuffer.startsWith('[') && !prefixBuffer.includes(']') && prefixBuffer.length < 14) {
+                return;
+              }
+              prefixResolved = true;
+              const cleaned = stripAgentPrefix(prefixBuffer);
+              prefixBuffer = '';
+              if (!cleaned) return;
+              message.content += cleaned;
+              this.emit({ type: 'message:chunk', groupId: flow.groupId, messageId: message.id, delta: cleaned });
+              return;
+            }
             message.content += delta;
             this.emit({ type: 'message:chunk', groupId: flow.groupId, messageId: message.id, delta });
           });
           checkAbort(flow.signal);
-          message.content = response.content;
-          outcome.content += response.content;
+          const cleanedFinal = stripAgentPrefix(response.content);
+          message.content = cleanedFinal;
+          outcome.content += cleanedFinal;
+        } catch (error) {
+          threwError = true;
+          throw error;
         } finally {
+          if (!prefixResolved && prefixBuffer) {
+            const cleaned = stripAgentPrefix(prefixBuffer);
+            if (cleaned) message.content += cleaned;
+          }
           message.isStreaming = false;
-          await this.upsert(message);
+          const isEmpty =
+            !message.content.trim() &&
+            !message.planProposal &&
+            !message.terminalExecution &&
+            !(message.fileDiffs && message.fileDiffs.length > 0) &&
+            !(response && response.toolCalls.length > 0);
+          if (isEmpty && !threwError) {
+            await this.repository.deleteMessage?.(flow.groupId, message.id);
+            this.emit({ type: 'message:delete', groupId: flow.groupId, messageId: message.id });
+          } else if (isEmpty && threwError) {
+            await this.repository.deleteMessage?.(flow.groupId, message.id);
+            this.emit({ type: 'message:delete', groupId: flow.groupId, messageId: message.id });
+          } else {
+            await this.upsert(message);
+          }
         }
         if (response.usage) {
           await this.repository.saveUsage({ id: randomUUID(), groupId: flow.groupId, agentId: agent.id, modelId: model.modelId, ...response.usage, estimatedCostIdr: 0, createdAt: new Date().toISOString() });
@@ -363,24 +466,28 @@ export class GuildEngine {
   private async performTool(flow: Flow, agent: AgentProfileConfig, phase: Phase, request: ToolRequest): Promise<ToolResult | { rejected: true }> {
     checkAbort(flow.signal);
     if (!toolAllowed(request.name, agent.role, phase)) throw new OrchestratorError('Tool denied');
-    const group = request.name === 'read_file' ? await this.group(flow.groupId) : await this.assertApproved(flow);
-    if (request.name === 'run_terminal') return this.terminal(flow, agent, request.command, group);
-    // Parse ulang scope di titik dispatch agar port tidak pernah menerima path di luar grup.
-    const scoped = { ...request, path: scopedPath(group.directoryPath, request.path) };
-    const result = await this.tools.execute(scoped, { groupId: flow.groupId, cwd: group.directoryPath, signal: flow.signal, onOutput() {} });
-    checkAbort(flow.signal);
-    if (result.kind !== 'file' || typeof result.content !== 'string') throw new OrchestratorError('Invalid file tool result');
-    if (result.fileDiffs) {
-      for (const diff of result.fileDiffs) {
-        scopedPath(group.directoryPath, diff.filePath);
-        if (!['created', 'modified', 'deleted'].includes(diff.action) || !Number.isSafeInteger(diff.additions) || diff.additions < 0 || !Number.isSafeInteger(diff.deletions) || diff.deletions < 0) throw new OrchestratorError('Invalid file diff result');
+    const isMutating = request.name === 'write_file' || request.name === 'patch_file' || request.name === 'run_terminal';
+    const run = async (): Promise<ToolResult | { rejected: true }> => {
+      const group = request.name === 'read_file' ? await this.group(flow.groupId) : await this.assertApproved(flow);
+      if (request.name === 'run_terminal') return this.terminal(flow, agent, request.command, group);
+      // Parse ulang scope di titik dispatch agar port tidak pernah menerima path di luar grup.
+      const scoped = { ...request, path: scopedPath(group.directoryPath, request.path) };
+      const result = await this.tools.execute(scoped, { groupId: flow.groupId, cwd: group.directoryPath, signal: flow.signal, onOutput() {} });
+      checkAbort(flow.signal);
+      if (result.kind !== 'file' || typeof result.content !== 'string') throw new OrchestratorError('Invalid file tool result');
+      if (result.fileDiffs) {
+        for (const diff of result.fileDiffs) {
+          scopedPath(group.directoryPath, diff.filePath);
+          if (!['created', 'modified', 'deleted'].includes(diff.action) || !Number.isSafeInteger(diff.additions) || diff.additions < 0 || !Number.isSafeInteger(diff.deletions) || diff.deletions < 0) throw new OrchestratorError('Invalid file diff result');
+        }
+        flow.diffs.push(...structuredClone(result.fileDiffs));
+        const message = this.message(flow.groupId, `${request.name}: ${request.path}`, agent);
+        message.fileDiffs = structuredClone(result.fileDiffs);
+        await this.upsert(message);
       }
-      flow.diffs.push(...structuredClone(result.fileDiffs));
-      const message = this.message(flow.groupId, `${request.name}: ${request.path}`, agent);
-      message.fileDiffs = structuredClone(result.fileDiffs);
-      await this.upsert(message);
-    }
-    return result;
+      return result;
+    };
+    return isMutating ? this.turns.runTool(flow.groupId, run) : run();
   }
 
   private async terminal(flow: Flow, agent: AgentProfileConfig, command: string, group: ChatGroup): Promise<ToolResult | { rejected: true }> {
