@@ -38,7 +38,11 @@ export function scopedPath(directory: string, target: string): string {
   const api = windows ? path.win32 : path.posix;
   // Tolak device namespace, ADS, drive-relative dan traversal sebelum normalisasi.
   if (/^(\\\\[?.]\\|[a-z]:(?![\\/]))/i.test(target) || target.split(/[\\/]/).includes('..')) throw new OrchestratorError('Tool path denied outside group directory');
-  const normalizedTarget = target.replace(/\\/g, '/');
+  let candidate = target;
+  if (windows && /^[\\/](?![\\/])/.test(candidate)) {
+    candidate = candidate.slice(1);
+  }
+  const normalizedTarget = candidate.replace(/\\/g, '/');
   if (windows ? /:/.test(normalizedTarget.replace(/^[a-z]:/i, '')) : /:/.test(normalizedTarget)) throw new OrchestratorError('Invalid tool path');
   const resolved = api.resolve(base, normalizedTarget);
   const relative = api.relative(base, resolved);

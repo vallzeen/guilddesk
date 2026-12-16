@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readdirSync } from 'node:fs';
 import type {
   AgentProfileConfig, ChatGroup, ChatMessage, ClientWsEvent, CoreAgentRole, EngineWsEvent,
   FileDiffSummary, ModelProviderConfig, PlanProposal, TerminalExecution, WarningNoteItem,
@@ -159,6 +160,23 @@ function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+function readWorkspaceSummary(directoryPath: string): string | undefined {
+  try {
+    const entries = readdirSync(directoryPath, { withFileTypes: true })
+      .filter((entry) => entry.name !== '.git' && entry.name !== 'node_modules')
+      .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name))
+      .sort((a, b) => a.localeCompare(b));
+    if (entries.length === 0) {
+      return 'Status Workspace: Direktori proyek saat ini masih KOSONG (belum ada file). Jangan panggil read_file sebelum file dibuat.';
+    }
+    const listed = entries.slice(0, 30);
+    const suffix = entries.length > 30 ? `, ... (+${entries.length - 30} lainnya)` : '';
+    return `Status Workspace: Berkas di root proyek -> ${listed.join(', ')}${suffix}.`;
+  } catch {
+    return undefined;
+  }
 }
 
 function safeError(error: unknown): string {
@@ -433,6 +451,8 @@ export class GuildEngine {
     const allAgents = await this.repository.listAgents();
     const agentsById = new Map(allAgents.map((a) => [a.id, a]));
     const history = options?.historySnapshot ?? await this.repository.listMessages(flow.groupId);
+    const groupInfo = await this.repository.getGroup(flow.groupId);
+    const workspaceSummary = !isGreeting && groupInfo ? readWorkspaceSummary(groupInfo.directoryPath) : undefined;
     const customPrompt = agent.systemPrompt.trim();
     const roleIdentity = `Anda adalah ${agent.displayName} (${agent.handle}) dalam tim kolaborasi GuildDesk.`;
     const systemContent = isGreeting
@@ -445,6 +465,7 @@ export class GuildEngine {
           customPrompt,
           roleIdentity,
           `PHASE=${phase}`,
+          workspaceSummary,
           instruction,
           'Gunakan function calls yang tersedia sesuai kebutuhan. Jangan mengeksekusi blok kode secara langsung. Perencanaan, audit, dan ringkasan bersifat read-only.',
         ].filter(Boolean).join('\n\n');
@@ -455,97 +476,93 @@ export class GuildEngine {
     ];
     const availableFunctions = isGreeting ? [] : functionsFor(agent.role, phase);
     const outcome: AgentOutcome = { content: '', audited: false };
+    const message = this.message(flow.groupId, '', agent);
+    message.isStreaming = true;
+    await this.upsert(message);
+    const consecutiveToolErrors = new Map<string, number>();
+    let sawToolCalls = false;
     this.activity(flow, agent, phase);
     try {
       for (let round = 0; round < this.maxToolRounds; round += 1) {
         checkAbort(flow.signal);
-        const message = this.message(flow.groupId, '', agent);
-        message.isStreaming = true;
-        await this.upsert(message);
         let response;
         let prefixResolved = false;
         let prefixBuffer = '';
         let insideThink = false;
-        let threwError = false;
-        try {
-          response = await this.model.complete(
-            { model, agent: effectiveAgent, messages, functions: availableFunctions, signal: flow.signal },
-            (delta) => {
-              if (flow.signal.aborted || !message.isStreaming) return;
-              if (!prefixResolved) {
-                prefixBuffer += delta;
-                if (insideThink) {
-                  const endIdx = prefixBuffer.toLowerCase().indexOf('</think>');
-                  if (endIdx === -1) return;
-                  prefixBuffer = prefixBuffer.slice(endIdx + '</think>'.length).trimStart();
-                  insideThink = false;
-                  if (!prefixBuffer) return;
-                }
-                const trimmedStart = prefixBuffer.trimStart();
-                if (trimmedStart.startsWith('<think>')) {
-                  insideThink = true;
-                  const endIdx = trimmedStart.toLowerCase().indexOf('</think>');
-                  if (endIdx === -1) return;
-                  prefixBuffer = trimmedStart.slice(endIdx + '</think>'.length).trimStart();
-                  insideThink = false;
-                  if (!prefixBuffer) return;
-                } else if ('<think>'.startsWith(trimmedStart.toLowerCase()) && trimmedStart.length < 7) {
-                  return;
-                }
-                if (prefixBuffer.startsWith('[') && !prefixBuffer.includes(']') && prefixBuffer.length < 14) {
-                  return;
-                }
-                prefixResolved = true;
-                const cleaned = sanitizeModelOutput(prefixBuffer);
-                prefixBuffer = '';
-                if (!cleaned) return;
-                message.content += cleaned;
-                this.emit({ type: 'message:chunk', groupId: flow.groupId, messageId: message.id, delta: cleaned });
+        const roundStartLen = message.content.length;
+        const needsSeparator = round > 0 && message.content.trim().length > 0;
+        let separatorEmitted = false;
+        const appendChunk = (chunk: string) => {
+          if (!chunk) return;
+          const textToEmit = needsSeparator && !separatorEmitted ? `\n\n${chunk}` : chunk;
+          separatorEmitted = true;
+          message.content += textToEmit;
+          this.emit({ type: 'message:chunk', groupId: flow.groupId, messageId: message.id, delta: textToEmit });
+        };
+
+        response = await this.model.complete(
+          { model, agent: effectiveAgent, messages, functions: availableFunctions, signal: flow.signal },
+          (delta) => {
+            if (flow.signal.aborted || !message.isStreaming) return;
+            if (!prefixResolved) {
+              prefixBuffer += delta;
+              if (insideThink) {
+                const endIdx = prefixBuffer.toLowerCase().indexOf('</think>');
+                if (endIdx === -1) return;
+                prefixBuffer = prefixBuffer.slice(endIdx + '</think>'.length).trimStart();
+                insideThink = false;
+                if (!prefixBuffer) return;
+              }
+              const trimmedStart = prefixBuffer.trimStart();
+              if (trimmedStart.startsWith('<think>')) {
+                insideThink = true;
+                const endIdx = trimmedStart.toLowerCase().indexOf('</think>');
+                if (endIdx === -1) return;
+                prefixBuffer = trimmedStart.slice(endIdx + '</think>'.length).trimStart();
+                insideThink = false;
+                if (!prefixBuffer) return;
+              } else if ('<think>'.startsWith(trimmedStart.toLowerCase()) && trimmedStart.length < 7) {
                 return;
               }
-              message.content += delta;
-              this.emit({ type: 'message:chunk', groupId: flow.groupId, messageId: message.id, delta });
-            },
-          );
-          checkAbort(flow.signal);
-          const cleanedFinal = sanitizeModelOutput(response.content);
-          message.content = cleanedFinal;
-          outcome.content += cleanedFinal;
-        } catch (error) {
-          threwError = true;
-          throw error;
-        } finally {
-          if (!prefixResolved && prefixBuffer && !insideThink) {
-            const cleaned = sanitizeModelOutput(prefixBuffer);
-            if (cleaned) message.content += cleaned;
-          }
-          message.isStreaming = false;
-          const isEmpty =
-            !message.content.trim() &&
-            !message.planProposal &&
-            !message.terminalExecution &&
-            !(message.fileDiffs && message.fileDiffs.length > 0) &&
-            !(response && response.toolCalls.length > 0);
-          if (isEmpty && !threwError) {
-            await this.repository.deleteMessage?.(flow.groupId, message.id);
-            this.emit({ type: 'message:delete', groupId: flow.groupId, messageId: message.id });
-          } else if (isEmpty && threwError) {
-            await this.repository.deleteMessage?.(flow.groupId, message.id);
-            this.emit({ type: 'message:delete', groupId: flow.groupId, messageId: message.id });
-          } else {
-            await this.upsert(message);
-          }
+              if (prefixBuffer.startsWith('[') && !prefixBuffer.includes(']') && prefixBuffer.length < 14) {
+                return;
+              }
+              prefixResolved = true;
+              const cleaned = sanitizeModelOutput(prefixBuffer);
+              prefixBuffer = '';
+              appendChunk(cleaned);
+              return;
+            }
+            appendChunk(delta);
+          },
+        );
+        checkAbort(flow.signal);
+        if (!prefixResolved && prefixBuffer && !insideThink) {
+          const cleaned = sanitizeModelOutput(prefixBuffer);
+          prefixBuffer = '';
+          appendChunk(cleaned);
         }
+        const cleanedFinal = sanitizeModelOutput(response.content);
+        const prefixText = message.content.slice(0, roundStartLen);
+        message.content = cleanedFinal
+          ? (prefixText.trim() ? `${prefixText}\n\n${cleanedFinal}` : cleanedFinal)
+          : prefixText;
+        outcome.content = message.content;
+
         if (response.usage) {
           await this.repository.saveUsage({ id: randomUUID(), groupId: flow.groupId, agentId: agent.id, modelId: model.modelId, ...response.usage, estimatedCostIdr: 0, createdAt: new Date().toISOString() });
           this.emit({ type: 'telemetry:context', groupId: flow.groupId, items: [{ agentId: agent.id, usedTokens: response.usage.promptTokens + response.usage.completionTokens, maxTokens: model.contextWindow, systemPromptTokens: Math.ceil(messages[0]!.content.length / 4), activeContextTokens: response.usage.promptTokens, fileBufferTokens: 0 }] });
         }
         if (!response.toolCalls.length) return outcome;
+        sawToolCalls = true;
         if (response.toolCalls.length > 32) throw new OrchestratorError('Too many tool calls');
         messages.push({ role: 'assistant', content: response.content, toolCalls: response.toolCalls });
+        let repeatedFailureStop = false;
         for (const call of response.toolCalls) {
           checkAbort(flow.signal);
+          const errorKey = `${call.name}:${call.arguments.trim()}`;
           let result: unknown;
+          let failed = false;
           try {
             const args = argumentsObject(call.arguments);
             if (call.name === 'propose_plan' && agent.role === 'product' && phase === 'planning') {
@@ -570,16 +587,46 @@ export class GuildEngine {
             }
           } catch (error) {
             if (flow.signal.aborted) throw abortError();
-            result = { error: safeError(error) };
+            failed = true;
+            const errText = error instanceof Error && error.message === 'File not found in workspace'
+              ? 'File not found in workspace'
+              : safeError(error);
+            result = { error: errText };
+          }
+          if (failed) {
+            const count = (consecutiveToolErrors.get(errorKey) ?? 0) + 1;
+            consecutiveToolErrors.set(errorKey, count);
+            if (count >= 2) {
+              repeatedFailureStop = true;
+              result = {
+                error: `${(result as { error: string }).error} (Batas pengulangan error tool yang sama tercapai; hentikan percobaan ulang.)`,
+              };
+            }
+          } else {
+            consecutiveToolErrors.delete(errorKey);
           }
           const content = JSON.stringify(result);
           await this.system(flow.groupId, `Tool ${call.name}: ${content}`);
           messages.push({ role: 'tool', content, toolCallId: call.id });
           if (flow.terminalRejected && phase !== 'summary') return outcome;
+          if (repeatedFailureStop) return outcome;
         }
       }
       throw new OrchestratorError('Tool loop limit exceeded');
     } finally {
+      message.isStreaming = false;
+      const isEmpty =
+        !message.content.trim() &&
+        !message.planProposal &&
+        !message.terminalExecution &&
+        !(message.fileDiffs && message.fileDiffs.length > 0);
+      if (isEmpty) {
+        await this.repository.deleteMessage?.(flow.groupId, message.id);
+        this.emit({ type: 'message:delete', groupId: flow.groupId, messageId: message.id });
+      } else {
+        await this.upsert(message);
+      }
+      void sawToolCalls;
       this.activity(flow, agent, phase, true);
     }
   }

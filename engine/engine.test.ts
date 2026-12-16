@@ -618,3 +618,15 @@ test('chat:clear WS and DELETE /api/groups/:groupId/messages clear history and p
   assert.equal(delRes.status, 200);
   assert.equal(engine.db.messages.forGroup(group.id).length, 0);
 });
+
+
+test('sandbox normalizes leading slash on Windows and returns File not found in workspace for missing files', t => {
+  const workspace = mkdtempSync(join(tmpdir(), 'guilddesk-norm-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  writeFileSync(join(workspace, 'package.json'), '{"name":"demo"}');
+  const files = createFsSandbox(groupFor(workspace));
+  assert.equal(files.read_file('/package.json'), '{"name":"demo"}');
+  assert.equal(files.read_file('\\package.json'), '{"name":"demo"}');
+  assert.deepEqual(files.list_dir('/'), [{ name: 'package.json', type: 'file' }]);
+  assert.throws(() => files.read_file('/missing.json'), /File not found in workspace/);
+});

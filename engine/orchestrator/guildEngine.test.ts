@@ -378,3 +378,90 @@ test('isConversationalGreeting and sanitizeModelOutput bypass tools/reasoning on
   const replyMsg = (await f.repository.listMessages('g')).find((m) => m.senderType === 'agent');
   assert.equal(replyMsg?.content, 'Halo, siap membantu!');
 });
+
+
+test('runAgent reuses single bubble across tool loops, caps repeated identical errors, and injects workspace summary', async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const emptyDir = mkdtempSync(join(tmpdir(), 'guilddesk-empty-'));
+  const populatedDir = mkdtempSync(join(tmpdir(), 'guilddesk-pop-'));
+  writeFileSync(join(populatedDir, 'index.ts'), 'export {};');
+  t.after(() => {
+    rmSync(emptyDir, { recursive: true, force: true });
+    rmSync(populatedDir, { recursive: true, force: true });
+  });
+
+  const f = fixtures();
+  await f.repository.saveGroup({ ...(await f.repository.getGroup('g'))!, directoryPath: emptyDir });
+  let round = 0;
+  let capturedSystem = '';
+  const engine = new GuildEngine({
+    repository: f.repository,
+    tools: {
+      async execute() {
+        throw new Error('File not found in workspace');
+      },
+    },
+    model: {
+      async complete(req) {
+        capturedSystem = req.messages[0]!.content;
+        round += 1;
+        return reply('', [call('read_file', { path: 'missing.ts' })]);
+      },
+    },
+    emit() {},
+  });
+
+  await engine.handle({
+    type: 'chat:send',
+    groupId: 'g',
+    content: '@research periksa isi proyek ini',
+    mentions: ['@research'],
+    attachments: [],
+  });
+
+  assert.match(capturedSystem, /Direktori proyek saat ini masih KOSONG/);
+  assert.equal(round, 2);
+  const agentBubbles = (await f.repository.listMessages('g')).filter((m) => m.senderType === 'agent');
+  assert.equal(agentBubbles.length, 0);
+
+  await f.repository.saveGroup({ ...(await f.repository.getGroup('g'))!, directoryPath: populatedDir });
+  let popSystem = '';
+  let popRound = 0;
+  const engine2 = new GuildEngine({
+    repository: f.repository,
+    tools: {
+      async execute() {
+        return { kind: 'file', content: 'export {};' };
+      },
+    },
+    model: {
+      async complete(req, onDelta) {
+        popSystem = req.messages[0]!.content;
+        popRound += 1;
+        if (popRound === 1) {
+          onDelta('Membaca file...');
+          return reply('Membaca file...', [call('read_file', { path: 'index.ts' })]);
+        }
+        onDelta('Selesai membaca.');
+        return reply('Selesai membaca.');
+      },
+    },
+    emit() {},
+  });
+
+  await engine2.handle({
+    type: 'chat:send',
+    groupId: 'g',
+    content: '@research baca file index.ts',
+    mentions: ['@research'],
+    attachments: [],
+  });
+
+  assert.match(popSystem, /Berkas di root proyek -> index\.ts/);
+  const popBubbles = (await f.repository.listMessages('g')).filter((m) => m.senderType === 'agent');
+  assert.equal(popBubbles.length, 1);
+  assert.match(popBubbles[0]!.content, /Membaca file\.\.\./);
+  assert.match(popBubbles[0]!.content, /Selesai membaca\./);
+});

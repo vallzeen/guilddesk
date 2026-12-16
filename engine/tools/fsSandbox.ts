@@ -29,16 +29,22 @@ export function resolveSandboxPath(group: Pick<ChatGroup, 'directoryPath'>, inpu
     throw new Error('Workspace must be an absolute directory.');
   }
   const canonicalRoot = realpathSync(root);
+  let normalizedInput = input;
+  if (!normalizedInput || normalizedInput === '.' || normalizedInput === './' || normalizedInput === '/' || normalizedInput === '\\') {
+    normalizedInput = '.';
+  } else if (/^[\\/](?![\\/])/.test(normalizedInput) && (process.platform === 'win32' || !inside(root, path.resolve(root, normalizedInput)))) {
+    normalizedInput = normalizedInput.slice(1);
+  }
   if (process.platform === 'win32') {
-    const segments = input.slice(path.parse(input).root.length).split(/[\\/]/);
-    if (/^[\\/]{2}[?.][\\/]/.test(input) || (path.parse(input).root && !path.isAbsolute(input)) ||
+    const segments = normalizedInput.slice(path.parse(normalizedInput).root.length).split(/[\\/]/);
+    if (/^[\\/]{2}[?.][\\/]/.test(normalizedInput) || (path.parse(normalizedInput).root && !path.isAbsolute(normalizedInput)) ||
         segments.some(segment => /[:<>"|?*\x00-\x1f]/.test(segment) ||
           /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(segment) ||
           (segment !== '.' && segment !== '..' && /[ .]$/.test(segment)))) {
       throw new Error('Unsupported Windows path.');
     }
   }
-  const target = path.resolve(root, input);
+  const target = path.resolve(root, normalizedInput);
   if (!inside(root, target)) throw new Error('Path is outside the workspace.');
   const relative = path.relative(root, target);
   const segments = relative ? relative.split(path.sep) : [];
@@ -47,7 +53,7 @@ export function resolveSandboxPath(group: Pick<ChatGroup, 'directoryPath'>, inpu
     current = path.join(current, segment);
     const info = optionalStat(current);
     if (!info && allowCreate && index === segments.length - 1) return { target: current, relative };
-    if (!info) throw new Error('Path does not exist.');
+    if (!info) throw new Error('File not found in workspace');
     if (info.isSymbolicLink() || !inside(canonicalRoot, realpathSync(current)) ||
         (info.isFile() && info.nlink !== 1)) {
       throw new Error('Linked paths are not supported in the workspace.');
