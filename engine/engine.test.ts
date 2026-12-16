@@ -363,8 +363,13 @@ test('SQLite persists apiProtocol/providerAdapter and model:test routes to /v1/r
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
     hitBody = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
-    response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify({ id: 'resp_1', status: 'completed' }));
+    if (hitBody.stream !== true) {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { code: 'stream_required', message: 'set stream to true' } }));
+      return;
+    }
+    response.setHeader('content-type', 'text/event-stream');
+    response.end('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"pong"}\n\n');
   });
   provider.listen(0, '127.0.0.1');
   await once(provider, 'listening');
@@ -412,8 +417,10 @@ test('SQLite persists apiProtocol/providerAdapter and model:test routes to /v1/r
   assert.equal(result.type, 'model:test_result');
   assert.equal(result.ok, true);
   assert.equal(hitPath, '/v1/responses');
-  assert.equal(hitBody.input, 'ping');
-  assert.equal(hitBody.max_output_tokens, 16);
+  assert.equal(hitBody.stream, true);
+  assert.equal(hitBody.store, false);
+  assert.equal(hitBody.instructions, 'You are a helpful assistant.');
+  assert.deepEqual(hitBody.input, [{ role: 'user', content: 'ping' }]);
 
   const saved = engine.db.models.get('resp-model');
   assert.equal(saved?.apiProtocol, 'openai-responses');
@@ -422,7 +429,7 @@ test('SQLite persists apiProtocol/providerAdapter and model:test routes to /v1/r
 
 
 test('discovery auto-detects apiProtocol and model:test self-heals endpoint mismatch to SQLite', async t => {
-  const provider = createServer((request, response) => {
+  const provider = createServer(async (request, response) => {
     if (request.url === '/v1/models') {
       response.setHeader('content-type', 'application/json');
       response.end(JSON.stringify({
@@ -439,8 +446,15 @@ test('discovery auto-detects apiProtocol and model:test self-heals endpoint mism
       return;
     }
     if (request.url === '/v1/responses') {
-      response.setHeader('content-type', 'application/json');
-      response.end(JSON.stringify({ id: 'resp_healed', status: 'completed' }));
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const parsed = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+      if (parsed.stream !== true) {
+        response.writeHead(400).end('stream_required');
+        return;
+      }
+      response.setHeader('content-type', 'text/event-stream');
+      response.end('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n');
       return;
     }
     response.writeHead(404).end();
@@ -499,4 +513,51 @@ test('discovery auto-detects apiProtocol and model:test self-heals endpoint mism
   assert.equal(result.detectedProtocol, 'openai-responses');
   assert.equal(result.detectedAdapter, 'aisdk:@opencode/ai/providers/openai-compatible/responses');
   assert.equal(engine.db.models.get('heal-test')?.apiProtocol, 'openai-responses');
+});
+
+
+test('model:test detects upstream SSE error inside HTTP 200 stream', async t => {
+  const provider = createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end('event: error\ndata: {"type":"error","error":{"message":"Invalid model quota"}}\n\n');
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  const port = (provider.address() as AddressInfo).port;
+  const engine = await startServer({ databasePath: ':memory:', port: 0 });
+  t.after(async () => {
+    provider.closeAllConnections();
+    engine.server.closeAllConnections();
+    await engine.close();
+    await new Promise<void>(done => provider.close(() => done()));
+  });
+
+  const base = `127.0.0.1:${(engine.server.address() as AddressInfo).port}`;
+  const ws = new WebSocket(`ws://${base}/ws`);
+  await once(ws, 'open');
+  const resultPromise = new Promise<EngineWsEvent>((resolve) => {
+    ws.on('message', data => {
+      const ev = JSON.parse(data.toString()) as EngineWsEvent;
+      if (ev.type === 'model:test_result') resolve(ev);
+    });
+  });
+  ws.send(JSON.stringify({
+    type: 'model:test',
+    config: {
+      id: 'err-stream',
+      label: 'Err Stream',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'secret',
+      modelId: 'gpt-5-codex',
+      apiProtocol: 'openai-responses',
+      supportedReasoning: ['off'],
+      contextWindow: 128000,
+    },
+  } satisfies ClientWsEvent));
+  const result = await resultPromise;
+  ws.close();
+
+  assert.equal(result.type, 'model:test_result');
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /Invalid model quota/);
 });

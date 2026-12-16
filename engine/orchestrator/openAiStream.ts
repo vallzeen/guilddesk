@@ -204,6 +204,131 @@ async function readSseStream(
   }
 }
 
+function extractUpstreamError(value: Record<string, unknown>): string | undefined {
+  if (value.error !== undefined && value.error !== null) {
+    if (typeof value.error === 'string' && value.error.trim()) return value.error;
+    if (isRecord(value.error) && typeof value.error.message === 'string' && value.error.message.trim()) {
+      return value.error.message;
+    }
+    return 'Upstream provider returned an error.';
+  }
+  const type = typeof value.type === 'string' ? value.type : '';
+  if (type === 'response.failed' || type === 'error') {
+    const respErr = isRecord(value.response) && isRecord(value.response.error) ? value.response.error : undefined;
+    if (typeof respErr?.message === 'string' && respErr.message.trim()) return respErr.message;
+    if (typeof value.message === 'string' && value.message.trim()) return value.message;
+    return 'Upstream provider reported stream failure.';
+  }
+  return undefined;
+}
+
+async function verifyStreamingProbe(
+  response: Response,
+  signal: AbortSignal,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+  if (!response.body) {
+    return { ok: false, error: 'Provider returned an empty response body.' };
+  }
+
+  if (contentType.includes('application/json')) {
+    try {
+      const text = await response.text();
+      const parsed: unknown = JSON.parse(text);
+      if (isRecord(parsed)) {
+        const err = extractUpstreamError(parsed);
+        if (err) return { ok: false, error: err };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Invalid JSON response from provider.' };
+    }
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let eventName = '';
+  let dataLines: string[] = [];
+  let sawValidChunk = false;
+
+  const inspectEvent = (): { done: boolean; ok?: boolean; error?: string } => {
+    if (!dataLines.length) {
+      eventName = '';
+      return { done: false };
+    }
+    const payload = dataLines.join('\n').trim();
+    const currentEvent = eventName;
+    dataLines = [];
+    eventName = '';
+    if (!payload) return { done: false };
+    if (payload === '[DONE]') {
+      sawValidChunk = true;
+      return { done: true, ok: true };
+    }
+    try {
+      const parsed: unknown = JSON.parse(payload);
+      if (isRecord(parsed)) {
+        const err = extractUpstreamError(parsed);
+        if (err) return { done: true, ok: false, error: err };
+        if (currentEvent === 'error') {
+          return { done: true, ok: false, error: 'Upstream SSE error event.' };
+        }
+        sawValidChunk = true;
+        return { done: true, ok: true };
+      }
+    } catch {
+      if (currentEvent === 'error') {
+        return { done: true, ok: false, error: payload.slice(0, 200) };
+      }
+    }
+    sawValidChunk = true;
+    return { done: true, ok: true };
+  };
+
+  try {
+    while (true) {
+      if (signal.aborted) return { ok: false, error: 'Connection probe timed out.' };
+      const { done, value } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const rawLine of buffer.split(/\r?\n/)) {
+            if (rawLine.startsWith('event:')) eventName = rawLine.slice(6).trim();
+            else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).replace(/^ /, ''));
+          }
+        }
+        const finalCheck = inspectEvent();
+        if (finalCheck.done) {
+          return finalCheck.ok ? { ok: true } : { ok: false, error: finalCheck.error ?? 'Upstream SSE error.' };
+        }
+        return sawValidChunk ? { ok: true } : { ok: false, error: 'Provider closed stream without sending any data.' };
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIndex: number;
+      while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
+        let line = buffer.slice(0, newlineIndex);
+        buffer = buffer.slice(newlineIndex + 1);
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+        if (line === '') {
+          const check = inspectEvent();
+          if (check.done) {
+            await reader.cancel().catch(() => {});
+            return check.ok ? { ok: true } : { ok: false, error: check.error ?? 'Upstream SSE error.' };
+          }
+        } else if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).replace(/^ /, ''));
+        }
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 async function probeProtocol(
   config: ModelProviderConfig,
   protocol: ApiProtocolFormat,
@@ -220,7 +345,13 @@ async function probeProtocol(
       'Content-Type': 'application/json',
       ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
     };
-    body = { model: config.modelId, input: 'ping', max_output_tokens: 16 };
+    body = {
+      model: config.modelId,
+      instructions: 'You are a helpful assistant.',
+      input: [{ role: 'user', content: 'ping' }],
+      stream: true,
+      store: false,
+    };
   } else if (protocol === 'anthropic') {
     url = anthropicUrl(config.baseUrl);
     headers = {
@@ -228,7 +359,12 @@ async function probeProtocol(
       'anthropic-version': '2023-06-01',
       ...(config.apiKey.trim() ? { 'x-api-key': config.apiKey.trim() } : {}),
     };
-    body = { model: config.modelId, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] };
+    body = {
+      model: config.modelId,
+      max_tokens: 16,
+      messages: [{ role: 'user', content: 'ping' }],
+      stream: true,
+    };
   } else if (protocol === 'google') {
     url = googleStreamUrl(config.baseUrl, config.modelId, config.apiKey);
     headers = { 'Content-Type': 'application/json' };
@@ -239,7 +375,12 @@ async function probeProtocol(
       'Content-Type': 'application/json',
       ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
     };
-    body = { model: config.modelId, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 };
+    body = {
+      model: config.modelId,
+      messages: [{ role: 'user', content: 'ping' }],
+      max_tokens: 16,
+      stream: true,
+    };
   }
 
   const response = await fetcher(url, {
@@ -262,8 +403,7 @@ async function probeProtocol(
       error: `HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
     };
   }
-  await response.body?.cancel().catch(() => {});
-  return { ok: true };
+  return verifyStreamingProbe(response, signal);
 }
 
 export async function testModelConnection(
@@ -562,11 +702,12 @@ export class OpenAiStreamer implements ModelPort {
         },
         body: JSON.stringify({
           model: request.model.modelId,
-          ...(instructions ? { instructions } : {}),
+          instructions: instructions || 'You are a helpful assistant.',
           input,
           ...(tools.length ? { tools } : {}),
           ...(reasoningEffort !== 'none' ? { reasoning: { effort: reasoningEffort } } : {}),
           stream: true,
+          store: false,
         }),
       }), signal);
 
