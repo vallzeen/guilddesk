@@ -350,3 +350,72 @@ test('model discovery normalizes URLs, detects metadata/fallbacks, and supports 
   assert.equal(engine.db.models.list().length, 2);
   assert.equal(engine.db.models.get('m1')?.providerName, 'OpenRouter');
 });
+
+
+test('SQLite persists apiProtocol/providerAdapter and model:test routes to /v1/responses', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'guilddesk-responses-'));
+  const dbPath = join(directory, 'guilddesk.sqlite');
+  let hitPath = '';
+  let hitBody: Record<string, unknown> = {};
+
+  const provider = createServer(async (request, response) => {
+    hitPath = request.url ?? '';
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    hitBody = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ id: 'resp_1', status: 'completed' }));
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  const port = (provider.address() as AddressInfo).port;
+  const engine = await startServer({ databasePath: dbPath, port: 0 });
+  t.after(async () => {
+    provider.closeAllConnections();
+    engine.server.closeAllConnections();
+    await engine.close();
+    await new Promise<void>(done => provider.close(() => done()));
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const base = `127.0.0.1:${(engine.server.address() as AddressInfo).port}`;
+  const model: ModelProviderConfig = {
+    id: 'resp-model',
+    label: 'Responses Model',
+    providerName: 'OpenCode Router',
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    apiKey: 'secret',
+    modelId: 'gpt-5-codex',
+    apiProtocol: 'openai-responses',
+    providerAdapter: 'aisdk:@opencode/ai/providers/openai-compatible/responses',
+    supportedReasoning: ['off', 'low', 'medium', 'high'],
+    contextWindow: 200000,
+  };
+  assert.equal((await fetch(`http://${base}/api/models`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(model),
+  })).status, 201);
+
+  const ws = new WebSocket(`ws://${base}/ws`);
+  await once(ws, 'open');
+  const resultPromise = new Promise<EngineWsEvent>((resolve) => {
+    ws.on('message', data => {
+      const ev = JSON.parse(data.toString()) as EngineWsEvent;
+      if (ev.type === 'model:test_result') resolve(ev);
+    });
+  });
+  ws.send(JSON.stringify({ type: 'model:test', config: model } satisfies ClientWsEvent));
+  const result = await resultPromise;
+  ws.close();
+
+  assert.equal(result.type, 'model:test_result');
+  assert.equal(result.ok, true);
+  assert.equal(hitPath, '/v1/responses');
+  assert.equal(hitBody.input, 'ping');
+  assert.equal(hitBody.max_output_tokens, 16);
+
+  const saved = engine.db.models.get('resp-model');
+  assert.equal(saved?.apiProtocol, 'openai-responses');
+  assert.equal(saved?.providerAdapter, 'aisdk:@opencode/ai/providers/openai-compatible/responses');
+});

@@ -9,6 +9,7 @@ import type {
 } from '../shared/protocol.js';
 import { openDatabase, type EngineDatabase } from './db/index.js';
 import { GuildEngine } from './orchestrator/guildEngine.ts';
+import { testModelConnection } from './orchestrator/openAiStream.ts';
 import { createSqliteRepositoryPort, createWorkspaceToolPort } from './orchestrator/ports.ts';
 import { TurnManager } from './orchestrator/turnManager.ts';
 import { ContextManager } from './tools/contextManager.js';
@@ -25,8 +26,10 @@ const groupSchema = z.object({
   lastMessagePreview: z.string(), lastMessageAt: z.string(), unreadCount: z.number().int().nonnegative(),
   executionMode: mode, planApproved: z.boolean(),
 }) satisfies z.ZodType<ChatGroup>;
+const apiProtocol = z.enum(['openai-chat', 'openai-responses', 'anthropic', 'google']);
 const modelSchema = z.object({
   id, label: z.string().min(1), providerName: z.string().optional(), baseUrl: z.url({ protocol: /^https?$/ }), apiKey: z.string(), modelId: z.string().min(1),
+  apiProtocol: apiProtocol.optional(), providerAdapter: z.string().optional(),
   supportedReasoning: z.array(reasoning), contextWindow: z.number().int().positive(),
   rateLimitRpm: z.number().positive().optional(), tokenLimitTpm: z.number().positive().optional(),
   lastTestStatus: z.enum(['untested', 'ok', 'error']).optional(), lastLatencyMs: z.number().nonnegative().optional(),
@@ -285,7 +288,26 @@ export async function startServer(options: ServerOptions = {}) {
         ws.close(1008, 'Invalid ClientWsEvent');
         return;
       }
-      const work = guildEngine.handle(event).catch(error => {
+      const work = (event.type === 'model:test'
+        ? testModelConnection(event.config).then(result => {
+            const saved = db.models.get(event.config.id);
+            if (saved && saved.baseUrl === event.config.baseUrl && saved.modelId === event.config.modelId) {
+              db.models.save({
+                ...saved,
+                lastTestStatus: result.ok ? 'ok' : 'error',
+                lastLatencyMs: result.latencyMs,
+              });
+            }
+            send(ws, JSON.stringify({
+              type: 'model:test_result',
+              configId: event.config.id,
+              ok: result.ok,
+              latencyMs: result.latencyMs,
+              ...(result.error ? { error: result.error } : {}),
+            } satisfies EngineWsEvent));
+          })
+        : guildEngine.handle(event)
+      ).catch(error => {
         if ('groupId' in event && db.groups.get(event.groupId)) warnGroup(event.groupId, 'lead', error);
         else ws.close(1008, 'Engine event could not be processed');
       });

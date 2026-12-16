@@ -66,6 +66,63 @@ class Messages extends Repository<ChatMessage> {
   }
 }
 
+class Models extends Repository<ModelProviderConfig> {
+  constructor(private connection: DatabaseSync) {
+    super(connection, 'models');
+  }
+
+  override get(id: string): ModelProviderConfig | undefined {
+    const row = this.connection
+      .prepare('SELECT payload, api_protocol, provider_adapter FROM models WHERE id = ?')
+      .get(id);
+    if (!row) return undefined;
+    const item = JSON.parse(row.payload as string) as ModelProviderConfig;
+    return {
+      ...item,
+      apiProtocol: item.apiProtocol ?? ((row.api_protocol as ModelProviderConfig['apiProtocol']) || 'openai-chat'),
+      ...(item.providerAdapter ?? (row.provider_adapter as string | null)
+        ? { providerAdapter: item.providerAdapter ?? (row.provider_adapter as string) }
+        : {}),
+    };
+  }
+
+  override save(item: ModelProviderConfig): ModelProviderConfig {
+    const normalized: ModelProviderConfig = {
+      ...item,
+      apiProtocol: item.apiProtocol ?? 'openai-chat',
+    };
+    this.connection.prepare(`
+      INSERT INTO models (id, payload, api_protocol, provider_adapter) VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        payload = excluded.payload,
+        api_protocol = excluded.api_protocol,
+        provider_adapter = excluded.provider_adapter
+    `).run(
+      normalized.id,
+      JSON.stringify(normalized),
+      normalized.apiProtocol ?? 'openai-chat',
+      normalized.providerAdapter ?? null,
+    );
+    return normalized;
+  }
+
+  override list(): ModelProviderConfig[] {
+    return this.connection
+      .prepare('SELECT payload, api_protocol, provider_adapter FROM models ORDER BY rowid')
+      .all()
+      .map((row) => {
+        const item = JSON.parse(row.payload as string) as ModelProviderConfig;
+        return {
+          ...item,
+          apiProtocol: item.apiProtocol ?? ((row.api_protocol as ModelProviderConfig['apiProtocol']) || 'openai-chat'),
+          ...(item.providerAdapter ?? (row.provider_adapter as string | null)
+            ? { providerAdapter: item.providerAdapter ?? (row.provider_adapter as string) }
+            : {}),
+        };
+      });
+  }
+}
+
 class Usage extends Repository<UsageLogRecord> {
   constructor(db: DatabaseSync) {
     super(db, 'usage');
@@ -121,7 +178,7 @@ export function openDatabase(filename: string) {
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
   const groups = new Repository<ChatGroup>(db, 'groups');
   const messages = new Messages(db);
-  const models = new Repository<ModelProviderConfig>(db, 'models');
+  const models = new Models(db);
   const agents = new Repository<AgentProfileConfig>(db, 'agents');
   const notifications = new Repository<NotificationSettings & { id: string }>(db, 'notifications');
   const warnings = new Repository<WarningNoteItem>(db, 'warnings');
@@ -147,6 +204,16 @@ export function openDatabase(filename: string) {
             id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL CHECK (json_valid(payload))
           ) STRICT
         `);
+      }
+      try {
+        db.exec("ALTER TABLE models ADD COLUMN api_protocol TEXT DEFAULT 'openai-chat'");
+      } catch {
+        // Column already exists
+      }
+      try {
+        db.exec('ALTER TABLE models ADD COLUMN provider_adapter TEXT');
+      } catch {
+        // Column already exists
       }
       for (const table of ['messages', 'warnings', 'usage']) {
         db.exec(`CREATE INDEX IF NOT EXISTS ${table}_group ON ${table}(json_extract(payload, '$.groupId'))`);

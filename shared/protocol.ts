@@ -10,6 +10,11 @@ export type CoreAgentRole =
 export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high';
 export type ExecutionMode = 'safe' | 'auto';
 export type NavPage = 'chat' | 'notifications' | 'agents' | 'models' | 'usage';
+export type ApiProtocolFormat =
+  | 'openai-chat'
+  | 'openai-responses'
+  | 'anthropic'
+  | 'google';
 
 export interface ModelProviderConfig {
   id: string;
@@ -18,6 +23,8 @@ export interface ModelProviderConfig {
   baseUrl: string;
   apiKey: string;
   modelId: string;
+  apiProtocol?: ApiProtocolFormat;
+  providerAdapter?: string;
   supportedReasoning: ReasoningLevel[];
   contextWindow: number;
   rateLimitRpm?: number;

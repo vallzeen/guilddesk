@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  ApiProtocolFormat,
   ClientWsEvent,
   DiscoveredModelItem,
   EngineWsEvent,
@@ -35,6 +36,65 @@ import { createId, readStored, writeStored } from "./storage";
 const LEVELS: ReasoningLevel[] = ["off", "low", "medium", "high"];
 
 type DiscoveryFilter = "all" | "free" | "reasoning" | "ctx128k";
+
+const PROTOCOL_PRESETS: {
+  label: string;
+  apiProtocol: ApiProtocolFormat;
+  providerAdapter: string;
+}[] = [
+  {
+    label: "OpenAI-Compatible",
+    apiProtocol: "openai-chat",
+    providerAdapter: "aisdk:@opencode/ai/providers/openai-compatible/chat",
+  },
+  {
+    label: "OpenAI Responses",
+    apiProtocol: "openai-responses",
+    providerAdapter: "aisdk:@opencode/ai/providers/openai-compatible/responses",
+  },
+  {
+    label: "Anthropic",
+    apiProtocol: "anthropic",
+    providerAdapter: "aisdk:@ai-sdk/anthropic",
+  },
+  {
+    label: "Google",
+    apiProtocol: "google",
+    providerAdapter: "aisdk:@ai-sdk/google",
+  },
+  {
+    label: "OpenAI",
+    apiProtocol: "openai-chat",
+    providerAdapter: "aisdk:@ai-sdk/openai",
+  },
+];
+
+function inferProtocolFromAdapter(
+  adapter: string,
+  fallback: ApiProtocolFormat = "openai-chat",
+): ApiProtocolFormat {
+  const lower = adapter.toLowerCase();
+  if (lower.includes("/responses") || lower.includes("responses")) {
+    return "openai-responses";
+  }
+  if (lower.includes("anthropic")) return "anthropic";
+  if (lower.includes("google") || lower.includes("gemini")) return "google";
+  if (lower.includes("chat") || lower.includes("openai")) return "openai-chat";
+  return fallback;
+}
+
+function protocolBadgeLabel(protocol?: ApiProtocolFormat): string {
+  switch (protocol) {
+    case "openai-responses":
+      return "Responses API";
+    case "anthropic":
+      return "Anthropic";
+    case "google":
+      return "Google";
+    default:
+      return "Chat Completions";
+  }
+}
 
 function formatContext(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M ctx`;
@@ -141,6 +201,8 @@ export function ModelsPage() {
     providerName: string;
     baseUrl: string;
     apiKey: string;
+    apiProtocol: ApiProtocolFormat;
+    providerAdapter: string;
     items: DiscoveredModelItem[];
   } | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -210,16 +272,21 @@ export function ModelsPage() {
     }
 
     // Pre-select models that are already saved for this baseUrl
-    const existingForUrl = new Set(
-      models
-        .filter((m) => normalizeBaseUrl(m.baseUrl) === cleanUrl)
-        .map((m) => m.modelId),
+    const existingModelsForUrl = models.filter(
+      (m) => normalizeBaseUrl(m.baseUrl) === cleanUrl,
     );
+    const existingForUrl = new Set(existingModelsForUrl.map((m) => m.modelId));
+    const defaultProtocol = existingModelsForUrl[0]?.apiProtocol ?? "openai-chat";
+    const defaultAdapter =
+      existingModelsForUrl[0]?.providerAdapter ??
+      "aisdk:@opencode/ai/providers/openai-compatible/chat";
 
     setDiscoveryModal({
       providerName: cleanName,
       baseUrl: cleanUrl,
       apiKey: targetApiKey,
+      apiProtocol: defaultProtocol,
+      providerAdapter: defaultAdapter,
       items: res.models,
     });
     setSelectedIds(existingForUrl);
@@ -312,6 +379,10 @@ export function ModelsPage() {
         baseUrl: cleanUrl,
         apiKey: discoveryModal.apiKey,
         modelId: item.modelId,
+        apiProtocol: discoveryModal.apiProtocol,
+        ...(discoveryModal.providerAdapter.trim()
+          ? { providerAdapter: discoveryModal.providerAdapter.trim() }
+          : {}),
         supportedReasoning: item.supportedReasoning,
         contextWindow: item.contextWindow,
         ...(item.rateLimitRpm !== undefined
@@ -583,7 +654,22 @@ export function ModelsPage() {
                   <article className="model-card" key={model.id}>
                     <div className="model-card-header">
                       <div className="model-card-title">
-                        <div className="provider-label">{model.label}</div>
+                        <div className="model-title-row">
+                          <span className="provider-label">{model.label}</span>
+                          <span
+                            className={`meta-pill ${
+                              model.apiProtocol === "openai-responses"
+                                ? "pill-reasoning"
+                                : model.apiProtocol === "anthropic"
+                                  ? "pill-api"
+                                  : model.apiProtocol === "google"
+                                    ? "pill-free"
+                                    : "pill-ctx"
+                            }`}
+                          >
+                            {protocolBadgeLabel(model.apiProtocol)}
+                          </span>
+                        </div>
                         <h4 className="model-id-code">{model.modelId}</h4>
                       </div>
                       <div
@@ -721,6 +807,64 @@ export function ModelsPage() {
               >
                 <X size={18} />
               </button>
+            </div>
+
+            {/* Default API Protocol / SDK Adapter for Discovered Models */}
+            <div className="protocol-selector-box">
+              <label className="form-field">
+                <span>
+                  API Protocol / SDK Adapter Default{" "}
+                  <strong className="protocol-inline-badge">
+                    ({protocolBadgeLabel(discoveryModal.apiProtocol)})
+                  </strong>
+                </span>
+                <input
+                  className="font-mono"
+                  value={discoveryModal.providerAdapter}
+                  placeholder="aisdk:@opencode/ai/providers/openai-compatible/responses"
+                  onChange={(e) => {
+                    const nextAdapter = e.target.value;
+                    setDiscoveryModal((current) =>
+                      current
+                        ? {
+                            ...current,
+                            providerAdapter: nextAdapter,
+                            apiProtocol: inferProtocolFromAdapter(
+                              nextAdapter,
+                              current.apiProtocol,
+                            ),
+                          }
+                        : current,
+                    );
+                  }}
+                />
+              </label>
+              <div className="protocol-preset-row">
+                {PROTOCOL_PRESETS.map((preset) => {
+                  const isActive =
+                    discoveryModal.providerAdapter === preset.providerAdapter;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      className={`filter-chip ${isActive ? "is-active" : ""}`}
+                      onClick={() =>
+                        setDiscoveryModal((current) =>
+                          current
+                            ? {
+                                ...current,
+                                apiProtocol: preset.apiProtocol,
+                                providerAdapter: preset.providerAdapter,
+                              }
+                            : current,
+                        )
+                      }
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Search & Quick Filter Chips */}
@@ -1066,6 +1210,52 @@ export function ModelsPage() {
                   </button>
                 </span>
               </label>
+              <label className="form-field full-field">
+                <span>
+                  API Protocol / SDK Adapter{" "}
+                  <strong className="protocol-inline-badge">
+                    ({protocolBadgeLabel(editing.apiProtocol)})
+                  </strong>
+                </span>
+                <input
+                  className="font-mono"
+                  value={editing.providerAdapter ?? ""}
+                  placeholder="aisdk:@opencode/ai/providers/openai-compatible/responses"
+                  onChange={(event) => {
+                    const nextAdapter = event.target.value;
+                    setEditing({
+                      ...editing,
+                      providerAdapter: nextAdapter,
+                      apiProtocol: inferProtocolFromAdapter(
+                        nextAdapter,
+                        editing.apiProtocol ?? "openai-chat",
+                      ),
+                    });
+                  }}
+                />
+              </label>
+              <div className="protocol-preset-row full-field">
+                {PROTOCOL_PRESETS.map((preset) => {
+                  const isActive =
+                    editing.providerAdapter === preset.providerAdapter;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      className={`filter-chip ${isActive ? "is-active" : ""}`}
+                      onClick={() =>
+                        setEditing({
+                          ...editing,
+                          apiProtocol: preset.apiProtocol,
+                          providerAdapter: preset.providerAdapter,
+                        })
+                      }
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
               <label className="form-field">
                 <span>Rate Limit (req/min)</span>
                 <input

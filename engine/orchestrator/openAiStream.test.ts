@@ -167,3 +167,66 @@ for (const status of [200, 503]) {
     }
   });
 }
+
+
+test('openai-responses streams text deltas, function calls, usage, and reports errors', async () => {
+  let capturedUrl = '';
+  let capturedBody: Record<string, unknown> = {};
+  const sseBody = [
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Halo "}\n\n',
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"dunia"}\n\n',
+    'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"id":"item_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}\n\n',
+    'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","item_id":"item_1","delta":"{\\"path\\":"}\n\n',
+    'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","item_id":"item_1","delta":"\\"README.md\\"}"}\n\n',
+    'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"id":"item_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\\"path\\":\\"README.md\\"}"}}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":42,"output_tokens":18,"output_tokens_details":{"reasoning_tokens":6}}}}\n\n',
+  ].join('');
+
+  const client = new OpenAiStreamer(async (input, init) => {
+    capturedUrl = String(input);
+    capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(sseBody));
+        controller.close();
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const deltas: string[] = [];
+  const baseReq = request();
+  const reply = await client.complete({
+    ...baseReq,
+    model: {
+      ...baseReq.model,
+      apiProtocol: 'openai-responses',
+      providerAdapter: 'aisdk:@opencode/ai/providers/openai-compatible/responses',
+    },
+    agent: { ...baseReq.agent, reasoningLevel: 'medium' },
+    messages: [
+      { role: 'system', content: 'System instruction' },
+      { role: 'user', content: 'Read README' },
+    ],
+    functions: [{ name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }],
+  }, (delta) => deltas.push(delta));
+
+  assert.match(capturedUrl, /\/v1\/responses$/);
+  assert.equal(capturedBody.instructions, 'System instruction');
+  assert.deepEqual(capturedBody.reasoning, { effort: 'medium' });
+  assert.equal(deltas.join(''), 'Halo dunia');
+  assert.equal(reply.content, 'Halo dunia');
+  assert.deepEqual(reply.toolCalls, [{ id: 'call_1', name: 'read_file', arguments: '{"path":"README.md"}' }]);
+  assert.deepEqual(reply.usage, { promptTokens: 42, completionTokens: 18, reasoningTokens: 6 });
+
+  const failingClient = new OpenAiStreamer(async () => new Response(
+    'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"message":"Quota exceeded"}}}\n\n',
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  ));
+  await assert.rejects(
+    failingClient.complete({
+      ...baseReq,
+      model: { ...baseReq.model, apiProtocol: 'openai-responses' },
+    }, () => {}),
+    /Quota exceeded/,
+  );
+});

@@ -1,3 +1,4 @@
+import type { ApiProtocolFormat, ModelProviderConfig } from '../../shared/protocol.ts';
 import type { ModelPort, ModelReply, ModelRequest, ModelToolCall } from './ports.ts';
 import { isRecord } from './ports.ts';
 import { abortError, checkAbort } from './turnManager.ts';
@@ -9,14 +10,61 @@ export class ProviderStreamError extends Error {
   }
 }
 
-export function completionUrl(baseUrl: string): string {
+export function resolveApiProtocol(
+  model: Pick<ModelProviderConfig, 'apiProtocol' | 'providerAdapter'>,
+): ApiProtocolFormat {
+  if (model.apiProtocol) return model.apiProtocol;
+  const adapter = (model.providerAdapter ?? '').toLowerCase();
+  if (adapter.includes('/responses') || adapter.includes('responses')) return 'openai-responses';
+  if (adapter.includes('anthropic')) return 'anthropic';
+  if (adapter.includes('google') || adapter.includes('gemini')) return 'google';
+  return 'openai-chat';
+}
+
+function validateBaseUrl(baseUrl: string): URL {
   const url = new URL(baseUrl);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new ProviderStreamError('Model endpoint invalid');
   }
+  return url;
+}
+
+export function completionUrl(baseUrl: string): string {
+  const url = validateBaseUrl(baseUrl);
   let path = url.pathname.replace(/\/+$/, '');
   if (!path.endsWith('/chat/completions')) path += path.endsWith('/v1') ? '/chat/completions' : '/v1/chat/completions';
   url.pathname = path;
+  return url.toString();
+}
+
+export function responsesUrl(baseUrl: string): string {
+  const url = validateBaseUrl(baseUrl);
+  let path = url.pathname.replace(/\/+$/, '');
+  if (path.endsWith('/chat/completions')) path = path.slice(0, -'/chat/completions'.length);
+  if (!path.endsWith('/responses')) path += path.endsWith('/v1') ? '/responses' : '/v1/responses';
+  url.pathname = path;
+  return url.toString();
+}
+
+export function anthropicUrl(baseUrl: string): string {
+  const url = validateBaseUrl(baseUrl);
+  let path = url.pathname.replace(/\/+$/, '');
+  if (!path.endsWith('/messages')) path += path.endsWith('/v1') ? '/messages' : '/v1/messages';
+  url.pathname = path;
+  return url.toString();
+}
+
+export function googleStreamUrl(baseUrl: string, modelId: string, apiKey: string): string {
+  const url = validateBaseUrl(baseUrl);
+  let path = url.pathname.replace(/\/+$/, '');
+  const cleanModel = modelId.replace(/^models\//, '');
+  if (!path.includes(':streamGenerateContent')) {
+    if (!path.endsWith('/v1beta') && !path.endsWith('/v1')) path += '/v1beta';
+    path += `/models/${encodeURIComponent(cleanModel)}:streamGenerateContent`;
+  }
+  url.pathname = path;
+  url.searchParams.set('alt', 'sse');
+  if (apiKey.trim()) url.searchParams.set('key', apiKey.trim());
   return url.toString();
 }
 
@@ -66,7 +114,140 @@ function cancellationOrAbort(pending: Promise<void>, signal: AbortSignal): Promi
   });
 }
 
-/** Tidak memakai SDK. reasoningLevel off dipetakan ke provider-compatible none. */
+async function readSseStream(
+  response: Response,
+  signal: AbortSignal,
+  onEvent: (eventType: string | undefined, payload: string) => boolean | void,
+): Promise<void> {
+  if (!response.body) throw new ProviderStreamError('Model request failed');
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const cancel = () => { void reader?.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    reader = response.body.getReader();
+    if (signal.aborted) { cancel(); throw abortError(); }
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let buffer = '';
+    let eventName: string | undefined;
+    let data: string[] = [];
+    let totalBytes = 0;
+    let stopped = false;
+
+    const flush = () => {
+      if (!data.length) {
+        eventName = undefined;
+        return;
+      }
+      const payload = data.join('\n');
+      const currentEvent = eventName;
+      data = [];
+      eventName = undefined;
+      if (onEvent(currentEvent, payload) === true) stopped = true;
+    };
+
+    while (!stopped) {
+      const item = await reader.read();
+      checkAbort(signal);
+      if (item.done) {
+        buffer += decoder.decode();
+        break;
+      }
+      totalBytes += item.value.byteLength;
+      if (totalBytes > 8 * 1024 * 1024) throw new ProviderStreamError('Model stream exceeds limit');
+      buffer += decoder.decode(item.value, { stream: true });
+      let end: number;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        let line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+        if (line === '') flush();
+        else if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+        if (stopped) break;
+      }
+    }
+  } finally {
+    try {
+      if (reader) await cancellationOrAbort(reader.cancel(), signal);
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      reader?.releaseLock();
+    }
+  }
+}
+
+export async function testModelConnection(
+  config: ModelProviderConfig,
+  fetcher: typeof fetch = fetch,
+): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+  const start = Date.now();
+  const protocol = resolveApiProtocol(config);
+  const signal = AbortSignal.timeout(15_000);
+  try {
+    let url: string;
+    let headers: Record<string, string>;
+    let body: Record<string, unknown>;
+
+    if (protocol === 'openai-responses') {
+      url = responsesUrl(config.baseUrl);
+      headers = {
+        'Content-Type': 'application/json',
+        ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
+      };
+      body = { model: config.modelId, input: 'ping', max_output_tokens: 16 };
+    } else if (protocol === 'anthropic') {
+      url = anthropicUrl(config.baseUrl);
+      headers = {
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+        ...(config.apiKey.trim() ? { 'x-api-key': config.apiKey.trim() } : {}),
+      };
+      body = { model: config.modelId, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] };
+    } else if (protocol === 'google') {
+      url = googleStreamUrl(config.baseUrl, config.modelId, config.apiKey);
+      headers = { 'Content-Type': 'application/json' };
+      body = { contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 16 } };
+    } else {
+      url = completionUrl(config.baseUrl);
+      headers = {
+        'Content-Type': 'application/json',
+        ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
+      };
+      body = { model: config.modelId, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 };
+    }
+
+    const response = await fetcher(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    if (!response.ok) {
+      let detail = '';
+      try {
+        detail = (await response.text()).slice(0, 200);
+      } catch {
+        // ignore
+      }
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        error: `HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
+      };
+    }
+    await response.body?.cancel().catch(() => {});
+    return { ok: true, latencyMs: Date.now() - start };
+  } catch (error) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - start,
+      error: error instanceof Error ? error.message : 'Model connection test failed.',
+    };
+  }
+}
+
+/** Tidak memakai SDK. Mendukung openai-chat, openai-responses, anthropic, dan google. */
 export class OpenAiStreamer implements ModelPort {
   private fetcher: typeof fetch;
 
@@ -77,7 +258,18 @@ export class OpenAiStreamer implements ModelPort {
   async complete(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
     const { signal } = request;
     checkAbort(signal);
-    if (!request.model.supportedReasoning.includes(request.agent.reasoningLevel)) throw new ProviderStreamError('Model reasoning level unsupported');
+    if (!request.model.supportedReasoning.includes(request.agent.reasoningLevel)) {
+      throw new ProviderStreamError('Model reasoning level unsupported');
+    }
+    const protocol = resolveApiProtocol(request.model);
+    if (protocol === 'openai-responses') return this.completeResponses(request, onDelta);
+    if (protocol === 'anthropic') return this.completeAnthropic(request, onDelta);
+    if (protocol === 'google') return this.completeGoogle(request, onDelta);
+    return this.completeChat(request, onDelta);
+  }
+
+  private async completeChat(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
+    const { signal } = request;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const cancel = () => { void reader?.cancel().catch(() => {}); };
     signal.addEventListener('abort', cancel, { once: true });
@@ -173,7 +365,6 @@ export class OpenAiStreamer implements ModelPort {
         checkAbort(signal);
         if (item.done) {
           buffer += decoder.decode();
-          // SSE tanpa delimiter penutup dianggap terpotong, bukan completion sukses.
           break;
         }
         totalBytes += item.value.byteLength;
@@ -210,6 +401,368 @@ export class OpenAiStreamer implements ModelPort {
         signal.removeEventListener('abort', cancel);
         reader?.releaseLock();
       }
+    }
+  }
+
+  private async completeResponses(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
+    const { signal } = request;
+    try {
+      const instructions = request.messages
+        .filter((m) => m.role === 'system')
+        .map((m) => m.content)
+        .join('\n\n')
+        .trim();
+
+      const input: Record<string, unknown>[] = [];
+      for (const msg of request.messages) {
+        if (msg.role === 'system') continue;
+        if (msg.role === 'tool') {
+          input.push({
+            type: 'function_call_output',
+            call_id: msg.toolCallId ?? '',
+            output: msg.content,
+          });
+        } else if (msg.role === 'assistant') {
+          if (msg.content) {
+            input.push({ role: 'assistant', content: msg.content });
+          }
+          if (msg.toolCalls?.length) {
+            for (const call of msg.toolCalls) {
+              input.push({
+                type: 'function_call',
+                call_id: call.id,
+                name: call.name,
+                arguments: call.arguments,
+              });
+            }
+          }
+        } else {
+          input.push({ role: 'user', content: msg.content });
+        }
+      }
+
+      const tools = request.functions.map((fn) => ({
+        type: 'function',
+        name: fn.name,
+        description: fn.description,
+        parameters: fn.parameters,
+      }));
+      const reasoningEffort = request.agent.reasoningLevel === 'off' ? 'none' : request.agent.reasoningLevel;
+
+      const response = await responseOrAbort(this.fetcher(responsesUrl(request.model.baseUrl), {
+        method: 'POST',
+        signal,
+        headers: {
+          Authorization: `Bearer ${request.model.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: request.model.modelId,
+          ...(instructions ? { instructions } : {}),
+          input,
+          ...(tools.length ? { tools } : {}),
+          ...(reasoningEffort !== 'none' ? { reasoning: { effort: reasoningEffort } } : {}),
+          stream: true,
+        }),
+      }), signal);
+
+      if (!response.ok || !response.body) {
+        if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
+        throw new ProviderStreamError('Model request failed');
+      }
+
+      const reply: ModelReply = { content: '', toolCalls: [] };
+      const callMap = new Map<string, ModelToolCall>();
+      const callOrder: string[] = [];
+      let completed = false;
+
+      await readSseStream(response, signal, (eventType, payload) => {
+        if (payload === '[DONE]') {
+          completed = true;
+          return true;
+        }
+        const value: unknown = JSON.parse(payload);
+        if (!isRecord(value)) throw new ProviderStreamError();
+        const type = typeof value.type === 'string' ? value.type : eventType ?? '';
+
+        if (type === 'response.failed' || type === 'error') {
+          const errObj = isRecord(value.error)
+            ? value.error
+            : isRecord(value.response) && isRecord(value.response.error)
+              ? value.response.error
+              : undefined;
+          const msg = typeof errObj?.message === 'string' ? errObj.message : 'Upstream Responses API error';
+          throw new ProviderStreamError(msg);
+        }
+
+        if (type === 'response.output_text.delta' && typeof value.delta === 'string') {
+          reply.content += value.delta;
+          onDelta(value.delta);
+        } else if (type === 'response.output_item.added' && isRecord(value.item) && value.item.type === 'function_call') {
+          const itemId = typeof value.item.id === 'string' ? value.item.id : String(callOrder.length);
+          const callId = typeof value.item.call_id === 'string' ? value.item.call_id : itemId;
+          const name = typeof value.item.name === 'string' ? value.item.name : '';
+          const args = typeof value.item.arguments === 'string' ? value.item.arguments : '';
+          if (!callMap.has(itemId)) {
+            callOrder.push(itemId);
+            callMap.set(itemId, { id: callId, name, arguments: args });
+          }
+        } else if (type === 'response.function_call_arguments.delta' && typeof value.delta === 'string') {
+          const itemId = typeof value.item_id === 'string' ? value.item_id : callOrder.at(-1) ?? '0';
+          let call = callMap.get(itemId);
+          if (!call) {
+            callOrder.push(itemId);
+            call = { id: itemId, name: '', arguments: '' };
+            callMap.set(itemId, call);
+          }
+          call.arguments += value.delta;
+        } else if (type === 'response.output_item.done' && isRecord(value.item) && value.item.type === 'function_call') {
+          const itemId = typeof value.item.id === 'string' ? value.item.id : String(callOrder.length);
+          const callId = typeof value.item.call_id === 'string' ? value.item.call_id : itemId;
+          const name = typeof value.item.name === 'string' ? value.item.name : '';
+          const args = typeof value.item.arguments === 'string' ? value.item.arguments : '';
+          if (!callMap.has(itemId)) callOrder.push(itemId);
+          callMap.set(itemId, {
+            id: callId,
+            name: name || callMap.get(itemId)?.name || '',
+            arguments: args || callMap.get(itemId)?.arguments || '{}',
+          });
+        } else if (type === 'response.completed') {
+          completed = true;
+          const resp = isRecord(value.response) ? value.response : undefined;
+          const usage = resp && isRecord(resp.usage) ? resp.usage : undefined;
+          if (usage) {
+            const details = isRecord(usage.output_tokens_details) ? usage.output_tokens_details : undefined;
+            reply.usage = {
+              promptTokens: count(usage.input_tokens),
+              completionTokens: count(usage.output_tokens),
+              reasoningTokens: count(details?.reasoning_tokens),
+            };
+          }
+          return true;
+        }
+        return false;
+      });
+
+      if (!completed) throw new ProviderStreamError('Responses API stream ended before completion');
+      reply.toolCalls = callOrder
+        .map((key) => callMap.get(key)!)
+        .filter((call) => Boolean(call.id && call.name));
+      for (const call of reply.toolCalls) {
+        if (!isRecord(JSON.parse(call.arguments))) throw new ProviderStreamError('Invalid tool call arguments');
+      }
+      checkAbort(signal);
+      return reply;
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      if (error instanceof ProviderStreamError) throw error;
+      throw new ProviderStreamError();
+    }
+  }
+
+  private async completeAnthropic(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
+    const { signal } = request;
+    try {
+      const system = request.messages
+        .filter((m) => m.role === 'system')
+        .map((m) => m.content)
+        .join('\n\n')
+        .trim();
+
+      const messages: Record<string, unknown>[] = [];
+      for (const msg of request.messages) {
+        if (msg.role === 'system') continue;
+        if (msg.role === 'tool') {
+          messages.push({
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: msg.toolCallId ?? '', content: msg.content }],
+          });
+        } else if (msg.role === 'assistant' && msg.toolCalls?.length) {
+          const blocks: Record<string, unknown>[] = [];
+          if (msg.content) blocks.push({ type: 'text', text: msg.content });
+          for (const call of msg.toolCalls) {
+            blocks.push({ type: 'tool_use', id: call.id, name: call.name, input: JSON.parse(call.arguments || '{}') });
+          }
+          messages.push({ role: 'assistant', content: blocks });
+        } else {
+          messages.push({ role: msg.role === 'assistant' ? 'assistant' : 'user', content: msg.content });
+        }
+      }
+
+      const tools = request.functions.map((fn) => ({
+        name: fn.name,
+        description: fn.description,
+        input_schema: fn.parameters,
+      }));
+
+      const response = await responseOrAbort(this.fetcher(anthropicUrl(request.model.baseUrl), {
+        method: 'POST',
+        signal,
+        headers: {
+          'x-api-key': request.model.apiKey,
+          'anthropic-version': '2023-06-01',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: request.model.modelId,
+          max_tokens: 4096,
+          ...(system ? { system } : {}),
+          messages,
+          ...(tools.length ? { tools } : {}),
+          stream: true,
+        }),
+      }), signal);
+
+      if (!response.ok || !response.body) {
+        if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
+        throw new ProviderStreamError('Anthropic model request failed');
+      }
+
+      const reply: ModelReply = { content: '', toolCalls: [] };
+      const blocks = new Map<number, ModelToolCall>();
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let stopped = false;
+
+      await readSseStream(response, signal, (eventType, payload) => {
+        const value: unknown = JSON.parse(payload);
+        if (!isRecord(value)) throw new ProviderStreamError();
+        const type = typeof value.type === 'string' ? value.type : eventType ?? '';
+
+        if (type === 'error') {
+          const errMsg = isRecord(value.error) && typeof value.error.message === 'string'
+            ? value.error.message
+            : 'Anthropic stream error';
+          throw new ProviderStreamError(errMsg);
+        }
+        if (type === 'message_start' && isRecord(value.message) && isRecord(value.message.usage)) {
+          promptTokens = count(value.message.usage.input_tokens);
+        } else if (type === 'content_block_start' && typeof value.index === 'number' && isRecord(value.content_block)) {
+          if (value.content_block.type === 'tool_use') {
+            blocks.set(value.index, {
+              id: typeof value.content_block.id === 'string' ? value.content_block.id : String(value.index),
+              name: typeof value.content_block.name === 'string' ? value.content_block.name : '',
+              arguments: '',
+            });
+          }
+        } else if (type === 'content_block_delta' && isRecord(value.delta)) {
+          if (value.delta.type === 'text_delta' && typeof value.delta.text === 'string') {
+            reply.content += value.delta.text;
+            onDelta(value.delta.text);
+          } else if (
+            value.delta.type === 'input_json_delta' &&
+            typeof value.delta.partial_json === 'string' &&
+            typeof value.index === 'number'
+          ) {
+            const call = blocks.get(value.index);
+            if (call) call.arguments += value.delta.partial_json;
+          }
+        } else if (type === 'message_delta' && isRecord(value.usage)) {
+          completionTokens = count(value.usage.output_tokens);
+        } else if (type === 'message_stop') {
+          stopped = true;
+          return true;
+        }
+        return false;
+      });
+
+      if (!stopped) throw new ProviderStreamError('Anthropic stream incomplete');
+      reply.toolCalls = [...blocks.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, call]) => ({ ...call, arguments: call.arguments || '{}' }));
+      if (promptTokens || completionTokens) {
+        reply.usage = { promptTokens, completionTokens, reasoningTokens: 0 };
+      }
+      checkAbort(signal);
+      return reply;
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      if (error instanceof ProviderStreamError) throw error;
+      throw new ProviderStreamError();
+    }
+  }
+
+  private async completeGoogle(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
+    const { signal } = request;
+    try {
+      const systemText = request.messages
+        .filter((m) => m.role === 'system')
+        .map((m) => m.content)
+        .join('\n\n')
+        .trim();
+
+      const contents = request.messages
+        .filter((m) => m.role !== 'system')
+        .map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }],
+        }));
+
+      const tools = request.functions.length
+        ? [{ functionDeclarations: request.functions.map((fn) => ({ name: fn.name, description: fn.description, parameters: fn.parameters })) }]
+        : undefined;
+
+      const response = await responseOrAbort(
+        this.fetcher(googleStreamUrl(request.model.baseUrl, request.model.modelId, request.model.apiKey), {
+          method: 'POST',
+          signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+            contents,
+            ...(tools ? { tools } : {}),
+          }),
+        }),
+        signal,
+      );
+
+      if (!response.ok || !response.body) {
+        if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
+        throw new ProviderStreamError('Google model request failed');
+      }
+
+      const reply: ModelReply = { content: '', toolCalls: [] };
+      await readSseStream(response, signal, (_eventType, payload) => {
+        if (payload === '[DONE]') return true;
+        const value: unknown = JSON.parse(payload);
+        if (!isRecord(value)) throw new ProviderStreamError();
+        if (isRecord(value.error)) {
+          throw new ProviderStreamError(typeof value.error.message === 'string' ? value.error.message : 'Google stream error');
+        }
+        if (Array.isArray(value.candidates) && isRecord(value.candidates[0])) {
+          const content = isRecord(value.candidates[0].content) ? value.candidates[0].content : undefined;
+          const parts = content && Array.isArray(content.parts) ? content.parts : [];
+          for (const part of parts) {
+            if (!isRecord(part)) continue;
+            if (typeof part.text === 'string') {
+              reply.content += part.text;
+              onDelta(part.text);
+            }
+            if (isRecord(part.functionCall) && typeof part.functionCall.name === 'string') {
+              reply.toolCalls.push({
+                id: `google-call-${reply.toolCalls.length}`,
+                name: part.functionCall.name,
+                arguments: JSON.stringify(part.functionCall.args ?? {}),
+              });
+            }
+          }
+        }
+        if (isRecord(value.usageMetadata)) {
+          reply.usage = {
+            promptTokens: count(value.usageMetadata.promptTokenCount),
+            completionTokens: count(value.usageMetadata.candidatesTokenCount),
+            reasoningTokens: count(value.usageMetadata.thoughtsTokenCount),
+          };
+        }
+        return false;
+      });
+
+      checkAbort(signal);
+      return reply;
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      if (error instanceof ProviderStreamError) throw error;
+      throw new ProviderStreamError();
     }
   }
 }
