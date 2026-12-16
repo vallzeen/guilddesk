@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { Bot, Check, ChevronDown, Plus, Upload, UserRound } from "lucide-react";
+import { Bot, Check, ChevronDown, Plus, Upload } from "lucide-react";
 import type { AgentProfileConfig, CoreAgentRole, ModelProviderConfig, ReasoningLevel } from "../../../shared/protocol";
+import {
+  AgentAvatar,
+  AGENT_AVATAR_PRESETS,
+  DEFAULT_ROLE_AVATAR_PRESET,
+} from "../../components/ui";
 import { fetchAgents, fetchModels, upsertAgent } from "../../lib/engineApi";
 import { createId, readStored, writeStored } from "./storage";
 
@@ -44,7 +49,10 @@ export function AgentsPage() {
     return () => { active = false; };
   }, []);
 
-  useEffect(() => writeStored("guilddesk.agents", agents), [agents]);
+  useEffect(() => {
+    writeStored("guilddesk.agents", agents);
+    window.dispatchEvent(new CustomEvent("guilddesk:agents-updated", { detail: agents }));
+  }, [agents]);
 
   const sortedAgents = useMemo(() => [
     ...coreAgents.map(({ role }) => agents.find((agent) => agent.role === role)).filter((agent): agent is AgentProfileConfig => Boolean(agent)),
@@ -92,14 +100,24 @@ export function AgentsPage() {
           const selectedModel = models.find(({ id }) => id === agent.modelConfigId);
           const allowedLevels = selectedModel?.supportedReasoning ?? ["off", "low", "medium", "high"];
           const avatarInputId = `avatar-${agent.id}`;
+          const presets = AGENT_AVATAR_PRESETS[agent.role] ?? AGENT_AVATAR_PRESETS.custom;
+          const activePreset = agent.avatarUrl?.startsWith("preset:")
+            ? agent.avatarUrl
+            : !agent.avatarUrl
+              ? DEFAULT_ROLE_AVATAR_PRESET[agent.role]
+              : "";
           return (
             <article className={`agent-card ${agent.enabled ? "" : "agent-disabled"}`} key={agent.id}>
               <div className="agent-card-top">
                 <div className="agent-avatar-wrap">
-                  {agent.avatarUrl
-                    ? <img className="agent-avatar" src={agent.avatarUrl} alt={`${agent.displayName} avatar`} />
-                    : <span className="agent-avatar agent-avatar-fallback" style={{ "--agent-color": agent.accentColor } as React.CSSProperties}>{agent.displayName.trim().slice(0, 1).toUpperCase() || <UserRound size={19} />}</span>}
-                  <label htmlFor={avatarInputId} className="avatar-upload" title="Unggah avatar"><Upload size={12} /></label>
+                  <AgentAvatar
+                    avatarUrl={agent.avatarUrl}
+                    role={agent.role}
+                    accentColor={agent.accentColor}
+                    displayName={agent.displayName}
+                    size="lg"
+                  />
+                  <label htmlFor={avatarInputId} className="avatar-upload" title="Unggah foto avatar"><Upload size={12} /></label>
                   <input id={avatarInputId} type="file" accept="image/*" className="visually-hidden" onChange={(event) => {
                     const file = event.currentTarget.files?.[0];
                     if (!file) return;
@@ -120,6 +138,36 @@ export function AgentsPage() {
                   <input type="checkbox" checked={agent.enabled} onChange={(event) => updateAgent(agent.id, { enabled: event.target.checked })} />
                   <span className="switch-track" />
                 </label>
+              </div>
+              <div className="preset-avatar-picker">
+                <span className="preset-avatar-label">Logo Siap Pakai</span>
+                <div className="preset-avatar-grid">
+                  {presets.map((preset) => {
+                    const Icon = preset.icon;
+                    const isSelected = activePreset === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        title={preset.label}
+                        aria-label={`Pilih logo ${preset.label}`}
+                        aria-pressed={isSelected}
+                        onClick={() => updateAgent(agent.id, { avatarUrl: preset.id })}
+                        style={{ "--agent-color": agent.accentColor } as React.CSSProperties}
+                        className={`preset-avatar-btn ${isSelected ? "is-selected" : ""}`}
+                      >
+                        <Icon size={16} strokeWidth={2} />
+                      </button>
+                    );
+                  })}
+                  <label
+                    htmlFor={avatarInputId}
+                    title="Unggah foto kustom"
+                    className={`preset-avatar-btn preset-upload-btn ${agent.avatarUrl && !agent.avatarUrl.startsWith("preset:") ? "is-selected" : ""}`}
+                  >
+                    <Upload size={15} strokeWidth={2} />
+                  </label>
+                </div>
               </div>
               <div className="agent-fields">
                 <label className="form-field">

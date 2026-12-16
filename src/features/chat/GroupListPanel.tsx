@@ -1,13 +1,15 @@
 import React, { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, PanelLeftClose, Plus } from "lucide-react";
+import { FolderOpen, FolderPlus, PanelLeftClose } from "lucide-react";
 import type { ChatGroup } from "../../../shared/protocol";
 import { Button, Modal, Tooltip } from "../../components/ui";
 
 export interface GroupListPanelProps {
   groups: ChatGroup[];
-  activeGroupId: string;
+  activeGroupId?: string;
   collapsed: boolean;
+  width: number;
+  isResizing?: boolean;
   onToggleCollapse: () => void;
   onSelectGroup: (groupId: string) => void;
   onCreateGroupFromFolder: (name: string, directoryPath: string) => void;
@@ -17,6 +19,8 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
   groups,
   activeGroupId,
   collapsed,
+  width,
+  isResizing = false,
   onToggleCollapse,
   onSelectGroup,
   onCreateGroupFromFolder,
@@ -24,10 +28,6 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
   const [modalOpen, setModalOpen] = useState(false);
   const [groupName, setGroupName] = useState("");
   const [directoryPath, setDirectoryPath] = useState("");
-
-  if (collapsed) {
-    return null;
-  }
 
   const pickDirectory = async (createImmediately: boolean) => {
     try {
@@ -71,30 +71,40 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
     <>
       <section
         aria-label="Daftar Obrolan"
-        className="flex h-full w-[250px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+        aria-hidden={collapsed}
+        style={{ width: collapsed ? 0 : width }}
+        className={[
+          "flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg-surface)]",
+          collapsed
+            ? "border-r-0 pointer-events-none opacity-0"
+            : "border-r border-[var(--border-subtle)] opacity-100",
+          isResizing ? "transition-none" : "transition-[width,opacity] duration-200 ease-out",
+        ].join(" ")}
       >
         {/* Header */}
-        <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5">
-          <h1 className="text-sm font-bold tracking-tight text-[var(--text-primary)]">
+        <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 min-w-0">
+          <h1 className="truncate text-[15px] font-bold tracking-tight text-[var(--text-primary)]">
             Obrolan
           </h1>
-          <div className="flex items-center gap-1">
-            <Button
-              variant="primary"
-              size="xs"
-              onClick={() => void pickDirectory(true)}
-              className="px-2"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Grup Baru</span>
-            </Button>
+          <div className="flex shrink-0 items-center gap-1">
+            <Tooltip content="Buat Grup Baru" side="bottom">
+              <Button
+                variant="primary"
+                size="icon"
+                onClick={() => void pickDirectory(true)}
+                aria-label="Buat Grup Baru"
+                className="h-8 w-8"
+              >
+                <FolderPlus className="h-4 w-4" />
+              </Button>
+            </Tooltip>
             <Tooltip content="Sembunyikan panel" side="bottom">
               <Button
                 variant="ghost"
                 size="icon"
                 onClick={onToggleCollapse}
                 aria-label="Sembunyikan panel obrolan"
-                className="h-7 w-7"
+                className="h-8 w-8"
               >
                 <PanelLeftClose className="h-4 w-4" />
               </Button>
@@ -102,57 +112,68 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
           </div>
         </div>
 
-        {/* Group List — Messenger style, NO folder icons, NO git branch labels */}
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {groups.map((group) => {
-            const isActive = group.id === activeGroupId;
-            return (
-              <button
-                key={group.id}
-                type="button"
-                onClick={() => onSelectGroup(group.id)}
-                className={[
-                  "w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition-colors cursor-pointer",
-                  isActive
-                    ? "bg-[var(--bg-elevated)] ring-1 ring-[var(--accent-primary)]/40"
-                    : "hover:bg-[var(--bg-elevated)]/60",
-                ].join(" ")}
-              >
-                {/* Round gradient avatar with group initials */}
-                <div
+        {/* Group List */}
+        <div className="flex-1 overflow-y-auto p-2 space-y-1 min-w-0">
+          {groups.length === 0 ? (
+            <div className="flex flex-col items-center justify-center px-3 py-10 text-center">
+              <p className="text-[13px] font-medium text-[var(--text-muted)]">
+                Belum ada grup proyek.
+              </p>
+              <p className="mt-1 text-[12px] text-[var(--text-muted)]/80">
+                Klik tombol ikon + di atas untuk memilih folder lokal.
+              </p>
+            </div>
+          ) : (
+            groups.map((group) => {
+              const isActive = group.id === activeGroupId;
+              return (
+                <button
+                  key={group.id}
+                  type="button"
+                  onClick={() => onSelectGroup(group.id)}
                   className={[
-                    "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-xs font-bold text-white shadow-xs",
-                    group.gradientClass,
+                    "w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition-colors cursor-pointer min-w-0",
+                    isActive
+                      ? "bg-[var(--bg-elevated)] ring-1 ring-[var(--accent-primary)]/40"
+                      : "hover:bg-[var(--bg-elevated)]/60",
                   ].join(" ")}
                 >
-                  {group.initials}
-                </div>
-
-                {/* Group name + last message preview + timestamp + unread badge */}
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
-                      {group.name}
-                    </span>
-                    <span className="shrink-0 text-[10px] text-[var(--text-muted)] font-mono-num">
-                      {group.lastMessageAt}
-                    </span>
+                  {/* Round gradient avatar with group initials */}
+                  <div
+                    className={[
+                      "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-[13px] font-bold text-white shadow-xs",
+                      group.gradientClass,
+                    ].join(" ")}
+                  >
+                    {group.initials}
                   </div>
 
-                  <div className="mt-0.5 flex items-center justify-between gap-2">
-                    <p className="truncate text-xs text-[var(--text-muted)]">
-                      {group.lastMessagePreview}
-                    </p>
-                    {group.unreadCount > 0 && (
-                      <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-[var(--accent-primary)] px-1 text-[10px] font-bold text-white font-mono-num">
-                        {group.unreadCount > 99 ? "99+" : group.unreadCount}
+                  {/* Group name + last message preview + timestamp + unread badge */}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
+                        {group.name}
                       </span>
-                    )}
+                      <span className="shrink-0 text-[12px] text-[var(--text-muted)] font-mono-num">
+                        {group.lastMessageAt}
+                      </span>
+                    </div>
+
+                    <div className="mt-0.5 flex items-center justify-between gap-2">
+                      <p className="truncate text-[13px] text-[var(--text-muted)]">
+                        {group.lastMessagePreview}
+                      </p>
+                      {group.unreadCount > 0 && (
+                        <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent-primary)] px-1.5 text-[12px] font-bold text-white font-mono-num">
+                          {group.unreadCount > 99 ? "99+" : group.unreadCount}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                </div>
-              </button>
-            );
-          })}
+                </button>
+              );
+            })
+          )}
         </div>
       </section>
 
@@ -185,7 +206,7 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
           <div>
             <label
               htmlFor="new-group-path"
-              className="block text-xs font-medium text-[var(--text-primary)] mb-1.5"
+              className="block text-[14px] font-medium text-[var(--text-primary)] mb-1.5"
             >
               Lokasi Direktori Lokal
             </label>
@@ -197,7 +218,7 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
                 value={directoryPath}
                 onChange={(e) => setDirectoryPath(e.target.value)}
                 placeholder="Contoh: D:/Projects/my-app"
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] font-mono focus:border-[var(--accent-primary)] focus:outline-none"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] font-mono focus:border-[var(--accent-primary)] focus:outline-none"
               />
               <Button
                 type="button"
@@ -206,7 +227,7 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
                 onClick={() => void pickDirectory(false)}
                 className="shrink-0"
               >
-                <FolderOpen className="h-3.5 w-3.5" />
+                <FolderOpen className="h-4 w-4" />
                 <span>Pilih</span>
               </Button>
             </div>
@@ -214,7 +235,7 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
           <div>
             <label
               htmlFor="new-group-name"
-              className="block text-xs font-medium text-[var(--text-primary)] mb-1.5"
+              className="block text-[14px] font-medium text-[var(--text-primary)] mb-1.5"
             >
               Nama Grup (opsional)
             </label>
@@ -224,7 +245,7 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
               value={groupName}
               onChange={(e) => setGroupName(e.target.value)}
               placeholder="Otomatis dari nama direktori jika dikosongkan"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>
         </form>

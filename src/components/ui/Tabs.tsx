@@ -35,17 +35,17 @@ export function Tabs<T extends string = string>({
             aria-selected={isActive}
             onClick={() => onChange(tab.id)}
             className={[
-              "relative flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-2.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap",
+              "relative flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-2 py-2.5 text-[13px] font-semibold transition-colors cursor-pointer whitespace-nowrap",
               isActive
                 ? "text-[var(--text-primary)]"
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
             ].join(" ")}
           >
-            <span>{tab.label}</span>
+            <span className="truncate">{tab.label}</span>
             {tab.badge !== undefined && tab.badge !== 0 && (
               <span
                 className={[
-                  "inline-flex min-w-4 items-center justify-center rounded-full px-1 py-0.2 text-[10px] font-mono tabular-nums",
+                  "inline-flex min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 py-0.5 text-[12px] font-mono tabular-nums",
                   isActive
                     ? "bg-[var(--accent-primary)]/20 text-[var(--accent-primary)]"
                     : "bg-[var(--bg-elevated)] text-[var(--text-muted)]",

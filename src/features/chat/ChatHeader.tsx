@@ -1,11 +1,16 @@
 import React from "react";
 import { PanelLeftOpen, Square } from "lucide-react";
-import type { ChatGroup, ExecutionMode } from "../../../shared/protocol";
-import { Button, Switch, Tooltip } from "../../components/ui";
+import type {
+  AgentProfileConfig,
+  ChatGroup,
+  ExecutionMode,
+} from "../../../shared/protocol";
+import { AgentAvatar, Button, Switch, Tooltip } from "../../components/ui";
 import { CORE_AGENTS } from "./constants";
 
 export interface ChatHeaderProps {
   group: ChatGroup;
+  agentProfiles?: Record<string, AgentProfileConfig>;
   sidebarCollapsed: boolean;
   onExpandSidebar: () => void;
   onChangeMode: (mode: ExecutionMode) => void;
@@ -14,6 +19,7 @@ export interface ChatHeaderProps {
 
 export const ChatHeader: React.FC<ChatHeaderProps> = ({
   group,
+  agentProfiles = {},
   sidebarCollapsed,
   onExpandSidebar,
   onChangeMode,
@@ -65,30 +71,42 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           className="flex items-center -space-x-1.5"
           aria-label="Daftar 7 agent aktif"
         >
-          {CORE_AGENTS.map((agent) => (
-            <Tooltip
-              key={agent.id}
-              side="bottom"
-              content={
-                <div className="flex flex-col">
-                  <span className="font-semibold text-[var(--text-primary)]">
-                    {agent.displayName} ({agent.handle})
-                  </span>
-                  <span className="text-[10px] text-[var(--text-muted)]">
-                    {agent.roleTitle}
-                  </span>
-                </div>
-              }
-            >
-              <div
-                style={{ backgroundColor: agent.colorVar }}
-                className="flex h-7 w-7 items-center justify-center rounded-full border-2 border-[var(--bg-surface)] text-[10px] font-bold text-white shadow-xs transition-transform hover:z-10 hover:scale-110 cursor-default select-none"
-                aria-label={`${agent.displayName} - ${agent.roleTitle}`}
+          {CORE_AGENTS.map((agent) => {
+            const profile = agentProfiles[agent.id];
+            const displayName = profile?.displayName ?? agent.displayName;
+            const handle = profile?.handle ?? agent.handle;
+            const accentColor = profile?.accentColor ?? agent.colorVar;
+            return (
+              <Tooltip
+                key={agent.id}
+                side="bottom"
+                content={
+                  <div className="flex flex-col">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {displayName} ({handle})
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {agent.roleTitle}
+                    </span>
+                  </div>
+                }
               >
-                {agent.initials}
-              </div>
-            </Tooltip>
-          ))}
+                <div
+                  className="rounded-full border-2 border-[var(--bg-surface)] transition-transform hover:z-10 hover:scale-110 cursor-default"
+                  aria-label={`${displayName} - ${agent.roleTitle}`}
+                >
+                  <AgentAvatar
+                    avatarUrl={profile?.avatarUrl}
+                    role={agent.role}
+                    accentColor={accentColor}
+                    displayName={displayName}
+                    initials={agent.initials}
+                    size="sm"
+                  />
+                </div>
+              </Tooltip>
+            );
+          })}
         </div>
 
         <div className="h-5 w-px bg-[var(--border-subtle)]" />

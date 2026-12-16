@@ -15,3 +15,14 @@ export type { TabOption, TabsProps } from "./Tabs";
 
 export { Tooltip } from "./Tooltip";
 export type { TooltipProps, TooltipSide } from "./Tooltip";
+
+export {
+  AgentAvatar,
+  AGENT_AVATAR_PRESETS,
+  DEFAULT_ROLE_AVATAR_PRESET,
+} from "./AgentAvatar";
+export type {
+  AgentAvatarPreset,
+  AgentAvatarProps,
+  AgentAvatarSize,
+} from "./AgentAvatar";

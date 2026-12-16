@@ -2206,3 +2206,135 @@ textarea:focus-visible {
     transition-duration: .01ms !important;
   }
 }
+
+
+/* --- Management Pages Typography Scale & Preset Avatar Picker --- */
+.main-panel .page-heading h1 {
+  font-size: 22px;
+  line-height: 1.25;
+}
+
+.main-panel .page-heading p,
+.main-panel .page-heading-meta,
+.main-panel .eyebrow,
+.main-panel .breadcrumbs {
+  font-size: 13px;
+}
+
+.main-panel .panel-heading h2,
+.main-panel .chart-heading h2,
+.main-panel .agent-title h3,
+.main-panel .model-card-title h3,
+.main-panel .notification-info-card h3,
+.main-panel .empty-state h3,
+.main-panel .modal-heading h2 {
+  font-size: 16px;
+  line-height: 1.35;
+}
+
+.main-panel .panel-heading p,
+.main-panel .agent-title p,
+.main-panel .model-card-title p,
+.main-panel .provider-label,
+.main-panel .agent-handle,
+.main-panel .toolbar-copy,
+.main-panel .inline-notice,
+.main-panel .save-status,
+.main-panel .field-hint,
+.main-panel .preset-copy small,
+.main-panel .custom-audio-button small,
+.main-panel .trigger-copy small,
+.main-panel .notification-info-card p,
+.main-panel .info-note,
+.main-panel .privacy-note,
+.main-panel .model-metrics span,
+.main-panel .summary-label,
+.main-panel .summary-card small,
+.main-panel .usage-footnote,
+.main-panel .record-count,
+.main-panel .chart-period,
+.main-panel .table-empty small,
+.main-panel .chart-empty small,
+.main-panel .usage-table-panel th,
+.main-panel .usage-table-panel td {
+  font-size: 13px;
+}
+
+.main-panel .form-field > span,
+.main-panel .form-field label,
+.main-panel .field-label-row label,
+.main-panel .reasoning-field legend,
+.main-panel .reasoning-field label,
+.main-panel .date-range label,
+.main-panel .form-field input,
+.main-panel .form-field select,
+.main-panel .form-field textarea,
+.main-panel .engine-endpoint input,
+.main-panel .usage-filters select,
+.main-panel .date-range input,
+.main-panel .preset-copy strong,
+.main-panel .custom-audio-button strong,
+.main-panel .trigger-copy strong,
+.main-panel .instructions-toggle {
+  font-size: 14px;
+}
+
+.main-panel .model-metrics strong,
+.main-panel .agent-bar-label {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.preset-avatar-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-canvas) 65%, transparent);
+}
+
+.preset-avatar-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.preset-avatar-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.preset-avatar-btn {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 1.5px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.preset-avatar-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--agent-color, var(--accent-primary));
+  color: var(--agent-color, var(--accent-primary));
+}
+
+.preset-avatar-btn.is-selected {
+  border-color: var(--agent-color, var(--accent-primary));
+  background: var(--agent-color, var(--accent-primary));
+  color: #ffffff;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--agent-color, var(--accent-primary)) 28%, transparent);
+}
+
+.preset-upload-btn {
+  border-style: dashed;
+}

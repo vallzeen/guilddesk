@@ -14,16 +14,18 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
+  AgentProfileConfig,
   ChatMessage,
   FileDiffSummary,
   PlanProposal,
   TerminalExecution,
 } from "../../../shared/protocol";
-import { Badge, Button } from "../../components/ui";
+import { AgentAvatar, Badge, Button } from "../../components/ui";
 import { CORE_AGENT_MAP } from "./constants";
 
 export interface MessageStreamProps {
   messages: ChatMessage[];
+  agentProfiles?: Record<string, AgentProfileConfig>;
   onPlanDecision: (planId: string, decision: "approve" | "revise") => void;
   onTerminalDecision: (execId: string, decision: "approve" | "reject") => void;
 }
@@ -244,6 +246,7 @@ const FileDiffCard: React.FC<{ diffs: FileDiffSummary[] }> = ({ diffs }) => {
 
 export const MessageStream: React.FC<MessageStreamProps> = ({
   messages,
+  agentProfiles = {},
   onPlanDecision,
   onTerminalDecision,
 }) => {
@@ -316,18 +319,27 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
             );
           }
 
+          const profile = msg.agentId ? agentProfiles[msg.agentId] : undefined;
           const agent = msg.agentId ? CORE_AGENT_MAP[msg.agentId] : undefined;
-          const agentColor = agent?.colorVar ?? "var(--accent-primary)";
-          const agentName = agent?.displayName ?? msg.agentId ?? "Agent";
+          const agentColor =
+            profile?.accentColor ?? agent?.colorVar ?? "var(--accent-primary)";
+          const agentName =
+            profile?.displayName ?? agent?.displayName ?? msg.agentId ?? "Agent";
+          const agentHandle = profile?.handle ?? agent?.handle;
+          const agentRole = profile?.role ?? agent?.role ?? "custom";
           const agentInitials = agent?.initials ?? "AG";
 
           return (
             <div key={msg.id} className="flex items-start gap-2.5">
-              <div
-                style={{ backgroundColor: agentColor }}
-                className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white shadow-xs select-none"
-              >
-                {agentInitials}
+              <div className="mt-0.5 shrink-0">
+                <AgentAvatar
+                  avatarUrl={profile?.avatarUrl}
+                  role={agentRole}
+                  accentColor={agentColor}
+                  displayName={agentName}
+                  initials={agentInitials}
+                  size="md"
+                />
               </div>
 
               <div className="max-w-[82%] min-w-[240px] rounded-2xl rounded-tl-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-xs">
@@ -340,9 +352,9 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                     >
                       {agentName}
                     </span>
-                    {agent && (
+                    {agentHandle && (
                       <span className="text-[10px] font-mono text-[var(--text-muted)]">
-                        {agent.handle}
+                        {agentHandle}
                       </span>
                     )}
                   </div>
