@@ -241,8 +241,25 @@ export function openDatabase(filename: string) {
     throw error;
   }
 
+  function clearGroupMessages(groupId: string): void {
+    transaction(() => {
+      db.prepare("DELETE FROM messages WHERE json_extract(payload, '$.groupId') = ?").run(groupId);
+      db.prepare('DELETE FROM context_snapshots WHERE group_id = ?').run(groupId);
+      const group = groups.get(groupId);
+      if (group) {
+        groups.save({
+          ...group,
+          planApproved: false,
+          lastMessagePreview: 'Obrolan dibersihkan',
+          lastMessageAt: new Date().toISOString(),
+          unreadCount: 0,
+        });
+      }
+    });
+  }
+
   return {
-    groups, messages, models, agents, warnings, usage, transaction,
+    groups, messages, models, agents, warnings, usage, transaction, clearGroupMessages,
     close: () => db.close(),
     notifications: {
       get(): NotificationSettings {

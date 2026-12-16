@@ -52,6 +52,18 @@ export function fetchGroupMessages(
   );
 }
 
+export async function clearGroupMessages(groupId: string): Promise<boolean> {
+  try {
+    const response = await fetch(
+      `${ENGINE_HTTP_URL}/api/groups/${encodeURIComponent(groupId)}/messages`,
+      { method: "DELETE" },
+    );
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 export function fetchGroupWarnings(
   groupId: string,
 ): Promise<WarningNoteItem[] | null> {

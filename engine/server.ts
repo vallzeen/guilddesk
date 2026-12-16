@@ -63,6 +63,7 @@ const clientEvent = z.discriminatedUnion('type', [
     mentions: z.array(z.string()).max(32), attachments: z.array(attachmentSchema).max(8) })
     .refine(event => event.content.trim() || event.attachments.length, 'Message or attachment required.'),
   z.object({ type: z.literal('chat:stop'), groupId: id }),
+  z.object({ type: z.literal('chat:clear'), groupId: id }),
   z.object({ type: z.literal('plan:decide'), groupId: id, planId: id, decision: z.enum(['approve', 'revise']), note: z.string().optional() }),
   z.object({ type: z.literal('terminal:decide'), groupId: id, execId: id, decision: z.enum(['approve', 'reject']) }),
   z.object({ type: z.literal('group:set_mode'), groupId: id, mode }),
@@ -108,17 +109,27 @@ function requireItem<T>(item: T | undefined): T {
   return item;
 }
 
-async function rest(request: IncomingMessage, url: URL, db: EngineDatabase) {
+async function rest(
+  request: IncomingMessage,
+  url: URL,
+  db: EngineDatabase,
+  hooks?: { clearGroup?: (groupId: string) => void },
+) {
   const method = request.method;
   if (method === 'GET' && url.pathname === '/health') return { ok: true };
   const match = /^\/api\/([^/]+)(?:\/([^/]+))?(?:\/([^/]+))?\/?$/.exec(url.pathname);
   if (!match) throw new HttpError(404, 'Route not found.');
   const [, collection, rawId, child] = match;
   const itemId = rawId ? decodeURIComponent(rawId) : undefined;
-  if (collection === 'groups' && itemId && child && method === 'GET') {
+  if (collection === 'groups' && itemId && child) {
     requireItem(db.groups.get(itemId));
-    if (child === 'messages') return db.messages.forGroup(itemId);
-    if (child === 'warnings') return db.warnings.forGroup(itemId);
+    if (method === 'GET' && child === 'messages') return db.messages.forGroup(itemId);
+    if (method === 'GET' && child === 'warnings') return db.warnings.forGroup(itemId);
+    if (method === 'DELETE' && child === 'messages') {
+      if (hooks?.clearGroup) hooks.clearGroup(itemId);
+      else db.clearGroupMessages(itemId);
+      return { ok: true, groupId: itemId };
+    }
   }
   if (child) throw new HttpError(404, 'Route not found.');
   if (collection === 'providers' && itemId === 'discover' && !child && method === 'POST') {
@@ -233,6 +244,13 @@ export async function startServer(options: ServerOptions = {}) {
     model: streamer,
     turns: turnManager,
   });
+  const clearGroup = (groupId: string) => {
+    turnManager.stop(groupId);
+    terminal.stop(groupId);
+    db.clearGroupMessages(groupId);
+    contextManager.resetGroup(groupId);
+    emit({ type: 'chat:cleared', groupId });
+  };
   const warnGroup = (groupId: string, agentId: string, error: unknown) => {
     const item = db.warnings.save({
       id: randomUUID(),
@@ -272,7 +290,7 @@ export async function startServer(options: ServerOptions = {}) {
     }
     try {
       const url = new URL(request.url ?? '/', 'http://localhost');
-      json(response, request.method === 'POST' ? 201 : 200, await rest(request, url, db));
+      json(response, request.method === 'POST' ? 201 : 200, await rest(request, url, db, { clearGroup }));
     } catch (error) {
       if (error instanceof HttpError) json(response, error.status, { error: error.message });
       else if (error instanceof SyntaxError || error instanceof URIError || error instanceof z.ZodError) {
@@ -301,7 +319,12 @@ export async function startServer(options: ServerOptions = {}) {
         ws.close(1008, 'Invalid ClientWsEvent');
         return;
       }
-      const work = (event.type === 'model:test'
+      const work = (event.type === 'chat:clear'
+        ? Promise.resolve().then(() => {
+            if (!db.groups.get(event.groupId)) throw new Error('Group not found.');
+            clearGroup(event.groupId);
+          })
+        : event.type === 'model:test'
         ? testModelConnection(event.config).then(result => {
             const saved = db.models.get(event.config.id);
             if (saved && saved.baseUrl === event.config.baseUrl && saved.modelId === event.config.modelId) {

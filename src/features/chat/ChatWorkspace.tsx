@@ -65,6 +65,7 @@ export interface ChatWorkspaceProps {
   ) => void;
   onChangeMode: (mode: ExecutionMode) => void;
   onStop: () => void;
+  onClearChat: () => void;
   onPlanDecision: (planId: string, decision: "approve" | "revise") => void;
   onTerminalDecision: (execId: string, decision: "approve" | "reject") => void;
   onCompactContext: (agentId?: string) => void;
@@ -83,6 +84,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onSendMessage,
   onChangeMode,
   onStop,
+  onClearChat,
   onPlanDecision,
   onTerminalDecision,
   onCompactContext,
@@ -243,6 +245,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               onExpandSidebar={() => setSidebarCollapsed(false)}
               onChangeMode={onChangeMode}
               onStop={onStop}
+              onClearChat={onClearChat}
             />
 
             <MessageStream

@@ -987,7 +987,7 @@ export class OpenAiStreamer implements ModelPort {
           const parts = content && Array.isArray(content.parts) ? content.parts : [];
           for (const part of parts) {
             if (!isRecord(part)) continue;
-            if (typeof part.text === 'string') {
+            if (typeof part.text === 'string' && part.thought !== true) {
               reply.content += part.text;
               onDelta(part.text);
             }

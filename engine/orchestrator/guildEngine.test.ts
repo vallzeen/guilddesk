@@ -328,3 +328,53 @@ test('@all preserves clientMessageId, streams concurrently with per-agent error 
     .join('');
   assert.doesNotMatch(chunkText, /^\[lead\]/);
 });
+
+
+test('isConversationalGreeting and sanitizeModelOutput bypass tools/reasoning on greetings and strip <think>/meta-reasoning', async () => {
+  const { isConversationalGreeting, sanitizeModelOutput } = await import('./guildEngine.ts');
+  assert.equal(isConversationalGreeting('@all halo'), true);
+  assert.equal(isConversationalGreeting('@lead selamat pagi tim!'), true);
+  assert.equal(isConversationalGreeting('@all tes'), true);
+  assert.equal(isConversationalGreeting('@coder buat API login sekarang'), false);
+  assert.equal(isConversationalGreeting('perbaiki bug pada server.ts'), false);
+
+  assert.equal(
+    sanitizeModelOutput('<think>The user is greeting me.</think>\nHalo! Ada yang bisa saya bantu?'),
+    'Halo! Ada yang bisa saya bantu?',
+  );
+  assert.equal(
+    sanitizeModelOutput("Thinking Process:\nThe user greeted the team.\n\n[lead] Halo semua! Siap membantu."),
+    'Halo semua! Siap membantu.',
+  );
+
+  const f = fixtures();
+  const captured: import('./ports.ts').ModelRequest[] = [];
+  const engine = new GuildEngine({
+    repository: f.repository,
+    tools: f.tools,
+    model: {
+      async complete(req, onDelta) {
+        captured.push(req);
+        const raw = '<think>Internal thought</think>Halo, siap membantu!';
+        onDelta(raw);
+        return { content: raw, toolCalls: [] };
+      },
+    },
+    emit() {},
+  });
+
+  await engine.handle({
+    type: 'chat:send',
+    groupId: 'g',
+    content: '@lead halo pagi!',
+    mentions: ['@lead'],
+    attachments: [],
+  });
+
+  assert.equal(captured.length, 1);
+  assert.deepEqual(captured[0]!.functions, []);
+  assert.equal(captured[0]!.agent.reasoningLevel, 'off');
+  assert.doesNotMatch(captured[0]!.messages[0]!.content, /PHASE=/);
+  const replyMsg = (await f.repository.listMessages('g')).find((m) => m.senderType === 'agent');
+  assert.equal(replyMsg?.content, 'Halo, siap membantu!');
+});

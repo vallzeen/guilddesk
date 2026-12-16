@@ -29,6 +29,7 @@ import {
 import { readStored } from "./features/management/storage";
 import { UsagePage } from "./features/management/UsagePage";
 import {
+  clearGroupMessages,
   ENGINE_WS_URL,
   fetchAgents,
   fetchGroupMessages,
@@ -151,6 +152,34 @@ export function App() {
               [event.groupId]: list.filter((m) => m.id !== event.messageId),
             };
           });
+          break;
+        }
+
+        case "chat:cleared": {
+          setMessagesByGroup((prev) => ({
+            ...prev,
+            [event.groupId]: [],
+          }));
+          setContextByGroup((prev) => ({
+            ...prev,
+            [event.groupId]: createZeroContextTelemetry(),
+          }));
+          setActivitiesByGroup((prev) => ({
+            ...prev,
+            [event.groupId]: [],
+          }));
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === event.groupId
+                ? {
+                    ...g,
+                    planApproved: false,
+                    lastMessagePreview: "Obrolan dibersihkan",
+                    unreadCount: 0,
+                  }
+                : g,
+            ),
+          );
           break;
         }
 
@@ -472,6 +501,40 @@ export function App() {
     }));
   };
 
+  const handleClearChat = () => {
+    if (!activeGroup) return;
+    if (
+      !window.confirm(
+        `Bersihkan seluruh riwayat obrolan di grup "${activeGroup.name}"?`,
+      )
+    ) {
+      return;
+    }
+    const groupId = activeGroup.id;
+    const sent = sendEvent({ type: "chat:clear", groupId });
+    if (!sent) {
+      void clearGroupMessages(groupId);
+    }
+    setMessagesByGroup((prev) => ({ ...prev, [groupId]: [] }));
+    setContextByGroup((prev) => ({
+      ...prev,
+      [groupId]: createZeroContextTelemetry(),
+    }));
+    setActivitiesByGroup((prev) => ({ ...prev, [groupId]: [] }));
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.id === groupId
+          ? {
+              ...g,
+              planApproved: false,
+              lastMessagePreview: "Obrolan dibersihkan",
+              unreadCount: 0,
+            }
+          : g,
+      ),
+    );
+  };
+
   const handlePlanDecision = (
     planId: string,
     decision: "approve" | "revise",
@@ -582,6 +645,7 @@ export function App() {
           onSendMessage={handleSendMessage}
           onChangeMode={handleChangeMode}
           onStop={handleStop}
+          onClearChat={handleClearChat}
           onPlanDecision={handlePlanDecision}
           onTerminalDecision={handleTerminalDecision}
           onCompactContext={handleCompactContext}

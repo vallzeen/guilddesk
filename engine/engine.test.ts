@@ -127,7 +127,7 @@ test('REST and WebSocket bridge stream replies, gate terminal commands and stop 
     if (last?.role === 'user' && last.content === 'Reply OK.') {
       return response.end(sse({ content: 'OK' }, 'stop'));
     }
-    if (sys.includes('GUILDDESK_PHASE=execution') && sys.includes('delegate_work') && last?.role !== 'tool') {
+    if (sys.includes('PHASE=execution') && sys.includes('delegate_work') && last?.role !== 'tool') {
       return response.end(sse({
         tool_calls: [{
           index: 0, id: 'delegate-call',
@@ -135,12 +135,12 @@ test('REST and WebSocket bridge stream replies, gate terminal commands and stop 
         }],
       }, 'tool_calls'));
     }
-    if (sys.includes('GUILDDESK_PHASE=audit') && last?.role !== 'tool') {
+    if (sys.includes('PHASE=audit') && last?.role !== 'tool') {
       return response.end(sse({
         tool_calls: [{ index: 0, id: 'audit-call', function: { name: 'audit_findings', arguments: JSON.stringify({ findings: [] }) } }],
       }, 'tool_calls'));
     }
-    if (sys.includes('GUILDDESK_PHASE=execution') && last?.role === 'user' && /terminal/.test(last.content)) {
+    if (sys.includes('PHASE=execution') && last?.role === 'user' && /terminal/.test(last.content)) {
       const command = last.content.includes('long')
         ? 'node -e "console.log(123); setInterval(() => {}, 1000)"'
         : 'node -e "console.log(123); console.error(456)"';
@@ -560,4 +560,61 @@ test('model:test detects upstream SSE error inside HTTP 200 stream', async t => 
   assert.equal(result.type, 'model:test_result');
   assert.equal(result.ok, false);
   assert.match(result.error ?? '', /Invalid model quota/);
+});
+
+
+test('chat:clear WS and DELETE /api/groups/:groupId/messages clear history and preserve group/agents/models', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'guilddesk-clear-'));
+  const engine = await startServer({ databasePath: ':memory:', port: 0 });
+  t.after(async () => {
+    engine.server.closeAllConnections();
+    await engine.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const group = { ...groupFor(directory), planApproved: true };
+  engine.db.groups.save(group);
+  engine.db.models.save(modelFor('http://127.0.0.1:1234/v1'));
+  engine.db.messages.save({
+    id: 'msg-clear-1',
+    groupId: group.id,
+    senderType: 'user',
+    content: 'Pesan lama',
+    mentions: [],
+    attachments: [],
+    createdAt: new Date().toISOString(),
+  });
+
+  const base = `127.0.0.1:${(engine.server.address() as AddressInfo).port}`;
+  const ws = new WebSocket(`ws://${base}/ws`);
+  await once(ws, 'open');
+  const clearedPromise = new Promise<EngineWsEvent>((resolve) => {
+    ws.on('message', (data) => {
+      const ev = JSON.parse(data.toString()) as EngineWsEvent;
+      if (ev.type === 'chat:cleared') resolve(ev);
+    });
+  });
+
+  ws.send(JSON.stringify({ type: 'chat:clear', groupId: group.id } satisfies ClientWsEvent));
+  const cleared = await clearedPromise;
+  ws.close();
+
+  assert.deepEqual(cleared, { type: 'chat:cleared', groupId: group.id });
+  assert.equal(engine.db.messages.forGroup(group.id).length, 0);
+  assert.equal(engine.db.groups.get(group.id)?.planApproved, false);
+  assert.equal(engine.db.agents.list().length, 7);
+  assert.equal(engine.db.models.list().length, 1);
+
+  engine.db.messages.save({
+    id: 'msg-clear-2',
+    groupId: group.id,
+    senderType: 'user',
+    content: 'Pesan baru',
+    mentions: [],
+    attachments: [],
+    createdAt: new Date().toISOString(),
+  });
+  const delRes = await fetch(`http://${base}/api/groups/${group.id}/messages`, { method: 'DELETE' });
+  assert.equal(delRes.status, 200);
+  assert.equal(engine.db.messages.forGroup(group.id).length, 0);
 });

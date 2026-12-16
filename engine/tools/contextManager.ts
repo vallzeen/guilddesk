@@ -59,6 +59,22 @@ export class ContextManager {
 
   private telemetry = new Map<string, Map<string, AgentContextTelemetry>>();
 
+  resetGroup(groupId: string) {
+    this.telemetry.delete(groupId);
+    const items: AgentContextTelemetry[] = this.db.agents.list().map((agent) => {
+      const model = agent.modelConfigId ? this.db.models.get(agent.modelConfigId) : undefined;
+      return {
+        agentId: agent.id,
+        usedTokens: 0,
+        maxTokens: model?.contextWindow ?? 128000,
+        systemPromptTokens: 0,
+        activeContextTokens: 0,
+        fileBufferTokens: 0,
+      };
+    });
+    this.emit({ type: 'telemetry:context', groupId, items });
+  }
+
   compactContext(groupId: string, agentId?: string) {
     if (!this.db.groups.get(groupId)) throw new Error('Chat group does not exist.');
     const agents = agentId ? this.db.agents.list().filter(agent => agent.id === agentId) : this.db.agents.list();

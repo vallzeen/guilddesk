@@ -1,5 +1,5 @@
 import React from "react";
-import { PanelLeftOpen, Square } from "lucide-react";
+import { PanelLeftOpen, Square, Trash2 } from "lucide-react";
 import type {
   AgentProfileConfig,
   ChatGroup,
@@ -15,6 +15,7 @@ export interface ChatHeaderProps {
   onExpandSidebar: () => void;
   onChangeMode: (mode: ExecutionMode) => void;
   onStop: () => void;
+  onClearChat: () => void;
 }
 
 export const ChatHeader: React.FC<ChatHeaderProps> = ({
@@ -24,6 +25,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onExpandSidebar,
   onChangeMode,
   onStop,
+  onClearChat,
 }) => {
   const isAutoRun = group.executionMode === "auto";
 
@@ -150,6 +152,18 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                 Auto-Run
               </span>
             </div>
+          </Tooltip>
+
+          <Tooltip content="Bersihkan Chat" side="bottom">
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onClearChat}
+              aria-label="Bersihkan Chat"
+              className="h-8 w-8 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
           </Tooltip>
 
           <Button
