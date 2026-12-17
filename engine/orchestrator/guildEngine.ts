@@ -179,6 +179,63 @@ function readWorkspaceSummary(directoryPath: string): string | undefined {
   }
 }
 
+function summarizeToolLog(toolName: string, rawArgs: string, result: unknown): string {
+  let target: string | undefined;
+  try {
+    const parsedArgs = JSON.parse(rawArgs) as Record<string, unknown>;
+    if (typeof parsedArgs.path === 'string' && parsedArgs.path.trim()) {
+      target = parsedArgs.path.trim();
+    } else if (typeof parsedArgs.command === 'string' && parsedArgs.command.trim()) {
+      target = parsedArgs.command.trim().slice(0, 80);
+    } else if (typeof parsedArgs.question === 'string' && parsedArgs.question.trim()) {
+      target = parsedArgs.question.trim().slice(0, 80);
+    } else if (typeof parsedArgs.title === 'string' && parsedArgs.title.trim()) {
+      target = parsedArgs.title.trim().slice(0, 80);
+    }
+  } catch {
+    // ignore malformed args
+  }
+
+  const summary: Record<string, unknown> = {
+    tool: toolName,
+    ...(target ? { target } : {}),
+  };
+
+  if (isRecord(result)) {
+    if (typeof result.error === 'string') {
+      summary.status = 'error';
+      summary.error = result.error;
+    } else if (result.rejected === true) {
+      summary.status = 'rejected';
+    } else {
+      summary.status = 'ok';
+      if (typeof result.content === 'string') {
+        const maxPreview = 600;
+        summary.preview = result.content.length > maxPreview
+          ? `${result.content.slice(0, maxPreview)}\n… (${result.content.length} karakter)`
+          : result.content;
+      } else if (typeof result.stdout === 'string' || typeof result.stderr === 'string') {
+        summary.exitCode = result.exitCode;
+        const out = [result.stdout, result.stderr].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join('\n');
+        if (out) {
+          summary.preview = out.length > 600 ? `${out.slice(0, 600)}\n…` : out;
+        }
+      } else if (typeof result.planId === 'string') {
+        summary.planId = result.planId;
+      } else if (typeof result.research === 'string') {
+        summary.preview = result.research.slice(0, 600);
+      }
+      if (Array.isArray(result.fileDiffs) && result.fileDiffs.length > 0) {
+        summary.fileDiffs = result.fileDiffs;
+      }
+    }
+  } else {
+    summary.status = 'ok';
+  }
+
+  return `Tool ${toolName}: ${JSON.stringify(summary)}`;
+}
+
 function safeError(error: unknown): string {
   if (error instanceof OrchestratorError) return error.message;
   if (error instanceof ProviderStreamError) return `Gagal merespons: ${error.message}`;
@@ -606,7 +663,7 @@ export class GuildEngine {
             consecutiveToolErrors.delete(errorKey);
           }
           const content = JSON.stringify(result);
-          await this.system(flow.groupId, `Tool ${call.name}: ${content}`);
+          await this.system(flow.groupId, summarizeToolLog(call.name, call.arguments, result));
           messages.push({ role: 'tool', content, toolCallId: call.id });
           if (flow.terminalRejected && phase !== 'summary') return outcome;
           if (repeatedFailureStop) return outcome;

@@ -1,8 +1,10 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardList,
   FileCode2,
   FileMinus2,
@@ -11,6 +13,7 @@ import {
   Paperclip,
   RotateCcw,
   Terminal,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import type {
@@ -22,6 +25,7 @@ import type {
 } from "../../../shared/protocol";
 import { AgentAvatar, Badge, Button } from "../../components/ui";
 import { CORE_AGENT_MAP } from "./constants";
+import { MarkdownMessage } from "./MarkdownMessage";
 
 export interface MessageStreamProps {
   messages: ChatMessage[];
@@ -29,6 +33,123 @@ export interface MessageStreamProps {
   onPlanDecision: (planId: string, decision: "approve" | "revise") => void;
   onTerminalDecision: (execId: string, decision: "approve" | "reject") => void;
 }
+
+interface ParsedToolLog {
+  toolName: string;
+  target?: string;
+  status: "ok" | "error" | "rejected";
+  detailText: string;
+}
+
+function parseToolLogMessage(content: string): ParsedToolLog | null {
+  const match = /^Tool\s+([a-zA-Z0-9_.-]+):\s*([\s\S]+)$/.exec(content.trim());
+  if (!match) return null;
+  const toolName = match[1];
+  const rawPayload = match[2].trim();
+
+  try {
+    const parsed = JSON.parse(rawPayload) as Record<string, unknown>;
+    const hasError =
+      parsed.status === "error" || typeof parsed.error === "string";
+    const isRejected =
+      parsed.status === "rejected" || parsed.rejected === true;
+    const status: ParsedToolLog["status"] = hasError
+      ? "error"
+      : isRejected
+        ? "rejected"
+        : "ok";
+
+    const target =
+      typeof parsed.target === "string"
+        ? parsed.target
+        : typeof parsed.path === "string"
+          ? parsed.path
+          : undefined;
+
+    let detailText: string;
+    if (typeof parsed.error === "string") {
+      detailText = parsed.error;
+    } else if (typeof parsed.preview === "string") {
+      detailText = parsed.preview.replace(/\r\n/g, "\n");
+    } else if (typeof parsed.content === "string") {
+      detailText = parsed.content.replace(/\r\n/g, "\n");
+    } else {
+      detailText = JSON.stringify(parsed, null, 2);
+    }
+
+    return { toolName, target, status, detailText };
+  } catch {
+    return {
+      toolName,
+      status: /error|denied|failed/i.test(rawPayload) ? "error" : "ok",
+      detailText: rawPayload.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n"),
+    };
+  }
+}
+
+const ToolLogCard: React.FC<{ parsed: ParsedToolLog }> = ({ parsed }) => {
+  const [expanded, setExpanded] = useState(false);
+
+  const statusLabel =
+    parsed.status === "error"
+      ? "gagal"
+      : parsed.status === "rejected"
+        ? "ditolak"
+        : "selesai";
+
+  const statusColor =
+    parsed.status === "error" || parsed.status === "rejected"
+      ? "text-[var(--status-danger)]"
+      : "text-[var(--status-success)]";
+
+  return (
+    <div className="mx-auto w-full max-w-[88%] min-w-0">
+      <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/90">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-1.5 text-left text-[12px] hover:bg-[var(--bg-elevated)]/60 transition-colors cursor-pointer"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            {expanded ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            )}
+            <Wrench className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+            <span className="shrink-0 font-mono font-semibold text-[var(--text-primary)]">
+              {parsed.toolName}
+            </span>
+            {parsed.target && (
+              <>
+                <span className="shrink-0 text-[var(--text-muted)]">·</span>
+                <span className="truncate font-mono text-[var(--text-muted)]">
+                  {parsed.target}
+                </span>
+              </>
+            )}
+            <span className="shrink-0 text-[var(--text-muted)]">·</span>
+            <span className={`shrink-0 font-semibold ${statusColor}`}>
+              {statusLabel}
+            </span>
+          </div>
+          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+            {expanded ? "Tutup" : "Detail"}
+          </span>
+        </button>
+
+        {expanded && (
+          <div className="max-h-[260px] max-w-full overflow-auto border-t border-[var(--border-subtle)] bg-[var(--terminal-bg)] px-3 py-2.5">
+            <pre className="m-0 whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed text-[var(--terminal-text)] [overflow-wrap:anywhere]">
+              {parsed.detailText}
+            </pre>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
 
 function formatClock(iso: string): string {
   const date = new Date(iso);
@@ -272,9 +393,13 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
       ) : (
         messages.map((msg) => {
           if (msg.senderType === "system") {
+            const parsedTool = parseToolLogMessage(msg.content);
+            if (parsedTool) {
+              return <ToolLogCard key={msg.id} parsed={parsedTool} />;
+            }
             return (
-              <div key={msg.id} className="flex justify-center">
-                <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
+              <div key={msg.id} className="flex justify-center min-w-0">
+                <span className="max-w-full rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] text-[var(--text-muted)] [overflow-wrap:anywhere]">
                   {msg.content}
                 </span>
               </div>
@@ -342,34 +467,32 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                 />
               </div>
 
-              <div className="max-w-[82%] min-w-[240px] rounded-2xl rounded-tl-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-xs">
+              <div className="max-w-[82%] min-w-0 overflow-hidden rounded-2xl rounded-tl-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-xs">
                 {/* Colored Agent Name Header */}
                 <div className="flex items-center justify-between gap-2 mb-1">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
                     <span
                       style={{ color: agentColor }}
-                      className="text-xs font-bold"
+                      className="truncate text-xs font-bold"
                     >
                       {agentName}
                     </span>
                     {agentHandle && (
-                      <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                      <span className="shrink-0 text-[10px] font-mono text-[var(--text-muted)]">
                         {agentHandle}
                       </span>
                     )}
                   </div>
                   {msg.isStreaming && (
-                    <span className="inline-flex items-center gap-1 text-[10px] text-[var(--accent-primary)]">
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-[var(--accent-primary)]">
                       <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-primary)]" />
                       mengetik...
                     </span>
                   )}
                 </div>
 
-                {/* Message content */}
-                <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--text-primary)]">
-                  {msg.content}
-                </p>
+                {/* Message content (Safe Markdown) */}
+                {msg.content && <MarkdownMessage content={msg.content} />}
 
                 {/* Plan Approval Gate Card */}
                 {msg.planProposal && (
