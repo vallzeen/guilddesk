@@ -10,6 +10,7 @@ import { createFsSandbox } from '../tools/fsSandbox.ts';
 import type { SearchTextOptions } from '../tools/fsSandbox.ts';
 import type { TerminalRunner } from '../tools/terminalRunner.ts';
 import { webResearch } from '../tools/webResearchTool.ts';
+import { OrchestratorError } from './toolPolicy.ts';
 
 /** Adapter wajib mengembalikan snapshot, upsert berdasarkan id, dan menjaga urutan pesan. */
 export interface RepositoryPort {
@@ -71,6 +72,8 @@ export interface ModelMessage {
   content: string;
   toolCalls?: ModelToolCall[];
   toolCallId?: string;
+  /** Asal pengguna asli; role user juga dipakai untuk catatan dan pesan rekan agent. */
+  isUserInput?: boolean;
 }
 
 export interface ModelRequest {
@@ -190,16 +193,39 @@ export function createWorkspaceToolPort(options: WorkspaceToolAdapterOptions): W
         }
         case 'patch_file': {
           const relPath = path.relative(context.cwd, request.path) || request.path;
-          const previous = sandbox.read_file(relPath);
-          const index = previous.indexOf(request.search);
-          if (index === -1) {
-            throw new Error('Search text not found in target file.');
+          if (!request.search.trim()) throw new OrchestratorError('Invalid argument: search', 'invalid_arguments');
+          let previous: string;
+          try { previous = sandbox.read_file(relPath); } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === 'ENOENT' || (error instanceof Error && error.message === 'File not found in workspace')) {
+              throw new OrchestratorError(`patch_file: file tidak ditemukan (ENOENT): ${relPath}. Gunakan list_files lalu read_file.`, 'file_not_found');
+            }
+            throw error;
           }
-          const updated =
-            previous.slice(0, index) +
-            request.replace +
-            previous.slice(index + request.search.length);
-          const diff = sandbox.write_file(relPath, updated);
+          const normalized = previous.replace(/\r\n/g, '\n');
+          const search = request.search.replace(/\r\n/g, '\n');
+          const index = normalized.indexOf(search);
+          const hint = `baris file: ${normalized.split('\n').length}; baris target: ${search.split('\n').length}. Gunakan read_file ulang dan sertakan konteks unik.`;
+          if (index === -1) {
+            throw new OrchestratorError(`patch_file: target tidak ditemukan; ${hint}`, 'target_not_found');
+          }
+          let count = 0;
+          for (let start = index; start !== -1; start = normalized.indexOf(search, start + 1)) count++;
+          if (count > 1) throw new OrchestratorError(`patch_file: target cocok di ${count} lokasi; ${hint}`, 'ambiguous_match');
+          // Offset asli menjaga line ending di bagian file yang tidak diganti.
+          const originalOffset = (offset: number) => {
+            let cursor = 0;
+            for (let i = 0; i < offset; i++, cursor++) {
+              if (previous[cursor] === '\r' && previous[cursor + 1] === '\n') cursor++;
+            }
+            return cursor;
+          };
+          const ending = previous.includes('\r\n') ? '\r\n' : '\n';
+          const updated = previous.slice(0, originalOffset(index)) + request.replace.replace(/\r\n/g, '\n').replace(/\n/g, ending) + previous.slice(originalOffset(index + search.length));
+          let diff: FileDiffSummary;
+          try { diff = sandbox.write_file(relPath, updated); } catch (error) {
+            throw new OrchestratorError(`patch_file: gagal menyimpan ${relPath} (${(error as NodeJS.ErrnoException).code ?? 'IO_ERROR'}): ${error instanceof Error ? error.message : String(error)}. Baca ulang dengan read_file sebelum mencoba lagi.`, 'fs_write_error');
+          }
           return { kind: 'file', content: `Patched ${diff.filePath}`, fileDiffs: [diff] };
         }
         case 'run_terminal': {

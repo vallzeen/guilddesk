@@ -12,6 +12,8 @@ import { abortError, checkAbort, TurnManager } from './turnManager.ts';
 import { argumentsObject, CANONICAL_ROLES, functionsFor, groupDirectory, OrchestratorError, parseTool, scopedPath, text, toolAllowed } from './toolPolicy.ts';
 import type { Phase } from './toolPolicy.ts';
 import { terminalEnvironmentContext, terminalFailureHint } from '../tools/terminalRunner.ts';
+import { modelTokens, prepareModelContext, redactDiagnostic } from './modelContext.ts';
+import { estimateTokens } from '../tools/contextManager.ts';
 
 export interface GuildEngineOptions {
   repository: RepositoryPort;
@@ -20,6 +22,8 @@ export interface GuildEngineOptions {
   model?: ModelPort;
   turns?: TurnManager;
   maxToolRounds?: number;
+  maxToolSteps?: number;
+  maxRepeatedToolFailures?: number;
 }
 
 interface Flow {
@@ -298,7 +302,7 @@ function buildHistoryMessages(
 ): ModelMessage[] {
   const result: ModelMessage[] = [];
   for (const item of history) {
-    if (item.isStreaming) continue;
+    if (item.isStreaming || (item.senderType !== 'user' && (item.toolLog || /^Tool\s+[\w.-]+:/.test(item.content)))) continue;
     const rawContent = item.content.trim();
     if (!rawContent && !item.planProposal && !item.terminalExecution) continue;
     if (NOISE_MESSAGE_REGEX.test(rawContent) || REFUSAL_MESSAGE_REGEX.test(rawContent)) continue;
@@ -326,10 +330,10 @@ function buildHistoryMessages(
     }
 
     const prev = result.at(-1);
-    if (prev && prev.role === role) {
+    if (prev && prev.role === role && item.senderType !== 'user') {
       prev.content = `${prev.content}\n\n${formatted}`;
     } else {
-      result.push({ role, content: formatted });
+      result.push({ role, content: formatted, isUserInput: item.senderType === 'user' });
     }
   }
   return result;
@@ -467,6 +471,7 @@ export class GuildEngine {
   private model: ModelPort;
   private emitter: (event: EngineWsEvent) => void;
   private maxToolRounds: number;
+  private maxRepeatedToolFailures: number;
   private terminalWaiters = new Map<string, TerminalWaiter>();
   private readFileCache = new Map<string, Map<string, CachedFileRead>>();
 
@@ -476,8 +481,10 @@ export class GuildEngine {
     this.model = options.model ?? new OpenAiStreamer();
     this.emitter = options.emit;
     this.turns = options.turns ?? new TurnManager();
-    this.maxToolRounds = options.maxToolRounds ?? 8;
+    this.maxToolRounds = options.maxToolSteps ?? options.maxToolRounds ?? 18;
+    this.maxRepeatedToolFailures = options.maxRepeatedToolFailures ?? 3;
     if (!Number.isInteger(this.maxToolRounds) || this.maxToolRounds < 1 || this.maxToolRounds > 32) throw new OrchestratorError('Invalid tool round limit');
+    if (!Number.isInteger(this.maxRepeatedToolFailures) || this.maxRepeatedToolFailures < 1) throw new OrchestratorError('Invalid repeated failure limit');
   }
 
   async handle(event: ClientWsEvent): Promise<void> {
@@ -500,8 +507,10 @@ export class GuildEngine {
     }
     await this.turns.run(event.groupId, async ({ signal }) => {
       const flow: Flow = { groupId: event.groupId, signal, diffs: [], terminals: [], terminalRejected: false };
+      const isRun = event.type === 'chat:send' || event.type === 'plan:decide';
       try {
         const group = await this.group(flow.groupId);
+        if (isRun) await this.runStatus(flow.groupId, 'running');
         checkAbort(signal);
         if (event.type === 'chat:send') {
           await this.send(flow, event);
@@ -522,9 +531,14 @@ export class GuildEngine {
         if (event.type === 'chat:send' || event.type === 'plan:decide') this.emit({ type: 'notify:sound', reason: 'agent_reply' });
       } catch (error) {
         const message = signal.aborted ? 'Turn stopped by user.' : safeError(error);
-        await this.system(flow.groupId, message);
+        const item = this.message(flow.groupId, message);
+        item.fatal = !signal.aborted;
+        if (signal.aborted) item.toolLog = { tool: 'run', status: 'info', detail: message };
+        await this.upsert(item);
         if (signal.aborted) throw abortError();
         throw new OrchestratorError(message);
+      } finally {
+        if (isRun) await this.runStatus(flow.groupId, signal.aborted ? 'stopped' : 'idle');
       }
     });
   }
@@ -534,6 +548,12 @@ export class GuildEngine {
   }
 
   private emit(event: EngineWsEvent): void { this.emitter(structuredClone(event)); }
+
+  private async runStatus(groupId: string, status: 'running' | 'idle' | 'stopped'): Promise<void> {
+    const group = await this.repository.getGroup(groupId);
+    if (group) await this.repository.saveGroup({ ...group, runStatus: status });
+    this.emit({ type: 'run:status', groupId, status });
+  }
 
   private async group(id: string): Promise<ChatGroup> {
     const group = await this.repository.getGroup(id);
@@ -883,10 +903,12 @@ export class GuildEngine {
           'Gunakan function calls yang tersedia sesuai kebutuhan. Jangan mengeksekusi blok kode secara langsung. Perencanaan, audit, dan ringkasan bersifat read-only.',
         ].filter(Boolean).join('\n\n');
 
-    const messages: ModelMessage[] = [
+    let messages: ModelMessage[] = [
       { role: 'system', content: systemContent },
       ...buildHistoryMessages(history, agent, agentsById),
     ];
+    const activePlan = history.filter(m => m.planProposal).at(-1)?.planProposal;
+    if (activePlan) messages[0]!.content += `\nRencana aktif: ${JSON.stringify(activePlan)}`;
     console.log(
       `[guild] turn=${agent.handle} phase=${phase} safeMode=${groupInfo?.executionMode === 'safe'} protocol=${resolveApiProtocol(model)} tools=${availableFunctions.map((fn) => fn.name).join(',') || 'none'}`,
     );
@@ -895,11 +917,31 @@ export class GuildEngine {
     message.isStreaming = true;
     await this.upsert(message);
     const consecutiveToolErrors = new Map<string, number>();
-    let sawToolCalls = false;
+    let consecutiveFailures = 0;
+    let toolSteps = 0;
+    let closingReason = '';
+    const priorRequest = history.filter(m => m.agentId === agent.id && m.tokenUsage?.lastRequest).at(-1)?.tokenUsage?.lastRequest;
+    const matchingRequest = priorRequest?.modelConfigId === model.id && priorRequest.modelId === model.modelId ? priorRequest : undefined;
+    let lastUsage = matchingRequest?.promptTokens ?? 0;
+    let lastEstimate = matchingRequest?.estimatedPromptTokens ?? modelTokens(messages, availableFunctions);
     this.activity(flow, agent, phase);
     try {
-      for (let round = 0; round < this.maxToolRounds; round += 1) {
+      for (let round = 0; round <= this.maxToolRounds; round += 1) {
         checkAbort(flow.signal);
+        if (toolSteps >= this.maxToolRounds && !closingReason) closingReason = `${toolSteps} langkah tool telah dijalankan; batas langkah produktif tercapai.`;
+        const functions = closingReason ? [] : availableFunctions;
+        if (closingReason) messages.push({ role: 'system', content: `${closingReason} Jangan panggil tool lagi. Berikan ringkasan hasil, kendala konkret, dan langkah berikutnya kepada pengguna.` });
+        const estimate = modelTokens(messages, functions);
+        const prepared = prepareModelContext(messages, functions, model.contextWindow, lastUsage ? lastUsage + Math.max(0, estimate - lastEstimate) : 0);
+        messages = prepared.messages;
+        if (prepared.compacted) {
+          const detail = `Auto-compact: ${prepared.before} → ${prepared.tokens} token estimasi / ${model.contextWindow}. Instruksi, rencana aktif, pesan terbaru dan pasangan tool dipertahankan.`;
+          console.log(`[guild] auto_compact agent=${agent.handle} ${detail}`);
+          const log = this.message(flow.groupId, '');
+          log.agentId = agent.id;
+          log.toolLog = { tool: 'auto_compact', status: 'info', detail };
+          await this.upsert(log);
+        }
         let response;
         let prefixResolved = false;
         let prefixBuffer = '';
@@ -916,7 +958,7 @@ export class GuildEngine {
         };
 
         response = await this.model.complete(
-          { model, agent: effectiveAgent, messages, functions: availableFunctions, signal: flow.signal },
+          { model, agent: effectiveAgent, messages, functions, signal: flow.signal },
           (delta) => {
             if (flow.signal.aborted || !message.isStreaming) return;
             if (!prefixResolved) {
@@ -964,17 +1006,51 @@ export class GuildEngine {
           : prefixText;
         outcome.content = message.content;
 
+        const promptTokens = response.usage?.promptTokens ?? prepared.tokens;
+        const outputTokens = response.usage?.completionTokens ?? estimateTokens(response.content);
+        const systemEstimate = messages.filter(m => m.role === 'system').reduce((n, m) => n + estimateTokens(m.content), 0);
+        const bufferEstimate = messages.filter(m => m.role === 'tool').reduce((n, m) => n + estimateTokens(m.content), 0);
+        const ratio = promptTokens / Math.max(1, prepared.tokens);
+        const systemTokens = Math.min(promptTokens, Math.floor(systemEstimate * ratio));
+        const bufferTokens = Math.min(promptTokens - systemTokens, Math.floor(bufferEstimate * ratio));
+        const previous = message.tokenUsage;
+        message.tokenUsage = {
+          system: (previous?.system ?? 0) + systemTokens,
+          context: (previous?.context ?? 0) + promptTokens - systemTokens - bufferTokens,
+          buffer: (previous?.buffer ?? 0) + bufferTokens,
+          output: (previous?.output ?? 0) + outputTokens,
+          total: (previous?.total ?? 0) + promptTokens + outputTokens,
+          contextWindow: model.contextWindow,
+          estimated: Boolean(previous?.estimated || !response.usage),
+          lastRequest: { modelConfigId: model.id, modelId: model.modelId, promptTokens, outputTokens, estimatedPromptTokens: prepared.tokens },
+        };
+        // Pertumbuhan estimasi berikutnya sudah mencakup output dan hasil tool.
+        lastUsage = promptTokens;
+        lastEstimate = prepared.tokens;
+        await this.upsert(message);
+
         if (response.usage) {
           await this.repository.saveUsage({ id: randomUUID(), groupId: flow.groupId, agentId: agent.id, modelId: model.modelId, ...response.usage, estimatedCostIdr: 0, createdAt: new Date().toISOString() });
           this.emit({ type: 'telemetry:context', groupId: flow.groupId, items: [{ agentId: agent.id, usedTokens: response.usage.promptTokens + response.usage.completionTokens, maxTokens: model.contextWindow, systemPromptTokens: Math.ceil(messages[0]!.content.length / 4), activeContextTokens: response.usage.promptTokens, fileBufferTokens: 0 }] });
         }
-        if (!response.toolCalls.length) return outcome;
-        sawToolCalls = true;
+        if (closingReason || !response.toolCalls.length) return outcome;
         if (response.toolCalls.length > 32) throw new OrchestratorError('Too many tool calls');
         messages.push({ role: 'assistant', content: response.content, toolCalls: response.toolCalls });
-        let repeatedFailureStop = false;
         for (const call of response.toolCalls) {
           checkAbort(flow.signal);
+          if (closingReason || toolSteps >= this.maxToolRounds) {
+            closingReason ||= `${toolSteps} langkah tool telah dijalankan; batas langkah produktif tercapai.`;
+            messages.push({ role: 'tool', content: JSON.stringify({ error: closingReason, skipped: true }), toolCallId: call.id });
+            continue;
+          }
+          toolSteps++;
+          const started = Date.now();
+          const log = this.message(flow.groupId, '');
+          log.agentId = agent.id;
+          let target: string | undefined;
+          try { const args = JSON.parse(call.arguments); target = args.path ?? args.command ?? args.query; } catch { /* Argumen ditangani di bawah. */ }
+          log.toolLog = { tool: call.name, target: target ? redactDiagnostic(String(target), [model.apiKey]) : undefined, status: 'running', detail: 'Tool sedang berjalan.' };
+          await this.upsert(log);
           const errorKey = `${call.name}:${call.arguments.trim()}`;
           let result: unknown;
           let failed = false;
@@ -1005,38 +1081,46 @@ export class GuildEngine {
               if (!toolAllowed(call.name, agent.role, phase)) throw new OrchestratorError(`Tool denied for ${agent.role} during ${phase}`);
               const group = await this.group(flow.groupId);
               const tool = parseTool(call.name, args, group.directoryPath);
-              result = await this.performTool(flow, agent, phase, tool);
+              result = await this.performTool(flow, agent, phase, tool, log, [model.apiKey]);
             }
           } catch (error) {
-            if (flow.signal.aborted) throw abortError();
+            if (flow.signal.aborted) {
+              log.toolLog = { ...log.toolLog!, status: 'rejected', detail: 'Tool dihentikan oleh pengguna.', durationMs: Date.now() - started };
+              await this.upsert(log);
+              throw abortError();
+            }
             failed = true;
-            const errText = error instanceof Error && error.message === 'File not found in workspace'
-              ? 'File not found in workspace'
-              : safeError(error);
+            const errText = redactDiagnostic(error instanceof Error ? error.message : String(error), [model.apiKey]);
+            console.error(`[guild] tool_error tool=${call.name} ${redactDiagnostic(error instanceof Error ? (error.stack ?? error.message).split('\n').slice(0, 4).join('\n') : String(error), [model.apiKey])}`);
             const hint = call.name === 'run_terminal' && error instanceof Error ? terminalFailureHint(error.message) : undefined;
-            result = { error: errText, ...(hint ? { hint } : {}) };
+            result = { error: errText, errorCode: error instanceof OrchestratorError ? error.errorCode : 'tool_error', ...(hint ? { hint } : {}) };
           }
+          if (isRecord(result) && typeof result.exitCode === 'number' && result.exitCode !== 0) failed = true;
           if (failed) {
+            consecutiveFailures++;
             const count = (consecutiveToolErrors.get(errorKey) ?? 0) + 1;
             consecutiveToolErrors.set(errorKey, count);
-            if (count >= 2) {
-              repeatedFailureStop = true;
+            if (count >= this.maxRepeatedToolFailures || consecutiveFailures >= this.maxRepeatedToolFailures) {
+              closingReason = `${consecutiveFailures} kegagalan tool berturut-turut; ${call.name}: ${isRecord(result) ? result.error ?? `exit code ${result.exitCode}` : 'tool gagal'}. Batas pengulangan error tercapai.`;
               result = {
                 ...(result as { error: string; hint?: string }),
                 error: `${(result as { error: string }).error} (Batas pengulangan error tool yang sama tercapai; hentikan percobaan ulang.)`,
               };
             }
           } else {
-            consecutiveToolErrors.delete(errorKey);
+            consecutiveFailures = 0;
+            consecutiveToolErrors.clear();
           }
-          const content = JSON.stringify(result);
-          await this.system(flow.groupId, summarizeToolLog(call.name, call.arguments, result));
+          const content = redactDiagnostic(JSON.stringify(result), [model.apiKey]);
+          const detail = !failed && (call.name === 'write_file' || call.name === 'patch_file') ? summarizeToolLog(call.name, call.arguments, result) : content;
+          log.toolLog = { ...log.toolLog!, status: failed ? 'error' : isRecord(result) && result.rejected === true ? 'rejected' : 'ok', detail: redactDiagnostic(detail, [model.apiKey]), durationMs: Date.now() - started,
+            ...(isRecord(result) && typeof result.errorCode === 'string' ? { errorCode: result.errorCode } : {}) };
+          await this.upsert(log);
           messages.push({ role: 'tool', content, toolCallId: call.id });
           if (flow.terminalRejected && phase !== 'summary') return outcome;
-          if (repeatedFailureStop) return outcome;
         }
       }
-      throw new OrchestratorError('Tool loop limit exceeded');
+      return outcome;
     } finally {
       if (agent.role === 'security' && phase === 'audit' && !outcome.audited && !outcome.auditToolRejected && message.content.trim()) {
         const parsedAudit = parseSecurityAuditOutput(message.content);
@@ -1089,7 +1173,6 @@ export class GuildEngine {
       } else {
         await this.upsert(message);
       }
-      void sawToolCalls;
       this.activity(flow, agent, phase, true);
     }
   }
@@ -1129,7 +1212,7 @@ export class GuildEngine {
     }
   }
 
-  private async performTool(flow: Flow, agent: AgentProfileConfig, phase: Phase, request: ToolRequest): Promise<ToolResult | { rejected: true }> {
+  private async performTool(flow: Flow, agent: AgentProfileConfig, phase: Phase, request: ToolRequest, log?: ChatMessage, secrets: string[] = []): Promise<ToolResult | { rejected: true }> {
     checkAbort(flow.signal);
     if (!toolAllowed(request.name, agent.role, phase)) throw new OrchestratorError('Tool denied');
     const isMutating = request.name === 'write_file' || request.name === 'patch_file' || request.name === 'run_terminal';
@@ -1137,7 +1220,7 @@ export class GuildEngine {
       const group = request.name === 'read_file' || request.name === 'list_files' || request.name === 'search_text'
         ? await this.group(flow.groupId)
         : await this.assertApproved(flow);
-      if (request.name === 'run_terminal') return this.terminal(flow, agent, request.command, group);
+      if (request.name === 'run_terminal') return this.terminal(flow, agent, request.command, group, log, secrets);
       if (request.name === 'search_text') {
         const scoped = parseTool(request.name, { ...request }, group.directoryPath);
         const result = await this.tools.execute(scoped, { groupId: flow.groupId, cwd: group.directoryPath, signal: flow.signal, onOutput() {} });
@@ -1202,7 +1285,7 @@ export class GuildEngine {
           if (!['created', 'modified', 'deleted'].includes(diff.action) || !Number.isSafeInteger(diff.additions) || diff.additions < 0 || !Number.isSafeInteger(diff.deletions) || diff.deletions < 0) throw new OrchestratorError('Invalid file diff result');
         }
         flow.diffs.push(...structuredClone(result.fileDiffs));
-        const message = this.message(flow.groupId, `${request.name}: ${request.path}`, agent);
+        const message = log ?? this.message(flow.groupId, `${request.name}: ${request.path}`, agent);
         message.fileDiffs = structuredClone(result.fileDiffs);
         await this.upsert(message);
       }
@@ -1211,10 +1294,13 @@ export class GuildEngine {
     return isMutating ? this.turns.runTool(flow.groupId, run) : run();
   }
 
-  private async terminal(flow: Flow, agent: AgentProfileConfig, command: string, group: ChatGroup): Promise<ToolResult | { rejected: true }> {
+  private async terminal(flow: Flow, agent: AgentProfileConfig, command: string, group: ChatGroup, log?: ChatMessage, secrets: string[] = []): Promise<ToolResult | { rejected: true }> {
     checkAbort(flow.signal);
-    const execution: TerminalExecution = { id: randomUUID(), command, cwd: group.directoryPath, stdout: '', stderr: '', status: group.executionMode === 'safe' ? 'waiting_approval' : 'running' };
-    const message = this.message(flow.groupId, `Terminal: ${command}`, agent);
+    const execution: TerminalExecution = { id: randomUUID(), command: redactDiagnostic(command, secrets), cwd: group.directoryPath, stdout: '', stderr: '', status: group.executionMode === 'safe' ? 'waiting_approval' : 'running' };
+    const message = log ?? this.message(flow.groupId, `Terminal: ${execution.command}`, agent);
+    const started = Date.now();
+    message.toolLog ??= { tool: 'run_terminal', target: execution.command, status: 'running', detail: 'Tool sedang berjalan.' };
+    message.senderType = 'agent';
     message.terminalExecution = execution;
     flow.terminals.push(execution);
     let removeAbort = () => {};
@@ -1244,19 +1330,26 @@ export class GuildEngine {
       await this.assertApproved(flow);
       execution.status = 'running';
       await this.upsert(message);
-      this.emit({ type: 'telemetry:activity', item: { id: `${flow.groupId}:${agent.id}`, groupId: flow.groupId, agentId: agent.id, status: 'running_cmd', detail: command, updatedAt: new Date().toISOString() } });
+      this.emit({ type: 'telemetry:activity', item: { id: `${flow.groupId}:${agent.id}`, groupId: flow.groupId, agentId: agent.id, status: 'running_cmd', detail: execution.command, updatedAt: new Date().toISOString() } });
+      const pendingOutput = { stdout: '', stderr: '' };
       const result = await this.tools.execute({ name: 'run_terminal', command }, {
         groupId: flow.groupId, cwd: group.directoryPath, signal: flow.signal, execId: execution.id,
         onOutput: (stream, chunk) => {
           if (flow.signal.aborted || execution.status !== 'running') return;
-          execution[stream] += chunk;
-          this.emit({ type: 'terminal:output', groupId: flow.groupId, execId: execution.id, stream, chunk });
+          // Tahan baris parsial agar rahasia yang terbelah antar chunk tetap tersanitasi.
+          pendingOutput[stream] += chunk;
+          const boundary = pendingOutput[stream].lastIndexOf('\n') + 1;
+          if (!boundary) return;
+          const safeChunk = redactDiagnostic(pendingOutput[stream].slice(0, boundary), secrets);
+          pendingOutput[stream] = pendingOutput[stream].slice(boundary);
+          execution[stream] += safeChunk;
+          this.emit({ type: 'terminal:output', groupId: flow.groupId, execId: execution.id, stream, chunk: safeChunk });
         },
       });
       checkAbort(flow.signal);
       if (result.kind !== 'terminal' || !Number.isSafeInteger(result.exitCode) || typeof result.stdout !== 'string' || typeof result.stderr !== 'string') throw new OrchestratorError('Invalid terminal result');
-      execution.stdout = result.stdout;
-      execution.stderr = result.stderr;
+      execution.stdout = redactDiagnostic(result.stdout, secrets);
+      execution.stderr = redactDiagnostic(result.stderr, secrets);
       execution.exitCode = result.exitCode;
       execution.status = result.exitCode === 0 ? 'success' : 'error';
       const hint = result.exitCode !== 0 ? terminalFailureHint(`${result.stdout}\n${result.stderr}`) : undefined;
@@ -1264,11 +1357,18 @@ export class GuildEngine {
     } catch (error) {
       execution.status = 'error';
       execution.stderr += flow.signal.aborted ? '\nStopped by user.' : '\nTerminal adapter failed.';
+      if (!log) {
+        message.toolLog.detail = redactDiagnostic(error instanceof Error ? error.message : String(error), secrets);
+        console.error(`[guild] tool_error tool=run_terminal ${redactDiagnostic(error instanceof Error ? (error.stack ?? error.message).split('\n').slice(0, 4).join('\n') : String(error), secrets)}`);
+      }
       throw error;
     } finally {
       removeAbort();
       if (this.terminalWaiters.get(flow.groupId)?.execId === execution.id) this.terminalWaiters.delete(flow.groupId);
       message.isStreaming = false;
+      if (!log) message.toolLog = { ...message.toolLog!, durationMs: Date.now() - started,
+        status: execution.status === 'success' ? 'ok' : execution.status === 'rejected' || flow.signal.aborted ? 'rejected' : 'error',
+        detail: execution.status === 'error' ? message.toolLog!.detail : `Terminal ${execution.status}; exit code ${execution.exitCode ?? 'tidak tersedia'}.` };
       await this.upsert(message);
     }
   }
@@ -1317,9 +1417,10 @@ export class GuildEngine {
       const start = flow.terminals.length;
       this.activity(flow, reviewer, 'review');
       try {
+        const reviewerModel = await this.modelConfig(reviewer);
         for (const command of delegation.validationCommands) {
           try {
-            await this.performTool(flow, reviewer, 'review', { name: 'run_terminal', command });
+            await this.performTool(flow, reviewer, 'review', { name: 'run_terminal', command }, undefined, [reviewerModel.apiKey]);
           } catch (error) {
             if (flow.signal.aborted) throw abortError();
             await this.system(flow.groupId, `Review validation failed: ${safeError(error)}`);

@@ -1,25 +1,22 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { FolderPlus, PanelLeftOpen } from "lucide-react";
+import { FolderPlus, PanelLeftOpen, PanelRightOpen } from "lucide-react";
 import type {
   AgentActivityLog,
-  AgentContextTelemetry,
   AgentProfileConfig,
   AttachmentItem,
   ChatGroup,
   ChatMessage,
   ExecutionMode,
-  WarningNoteItem,
 } from "../../../shared/protocol";
 import { Button, Modal, Tooltip } from "../../components/ui";
 import { GroupListPanel } from "./GroupListPanel";
 import { ChatHeader } from "./ChatHeader";
 import { MessageStream } from "./MessageStream";
 import { MessageComposer } from "./MessageComposer";
-import { TelemetryPanel } from "./TelemetryPanel";
+import { ToolLogPanel } from "./ToolLogPanel";
 
 const LEFT_WIDTH_KEY = "guilddesk.layout.leftWidth";
 const RIGHT_WIDTH_KEY = "guilddesk.layout.rightWidth";
-const TELEMETRY_TOP_KEY = "guilddesk.layout.telemetryTopPct";
 
 const MIN_LEFT = 200;
 const MAX_LEFT = 360;
@@ -29,9 +26,6 @@ const MIN_RIGHT = 260;
 const MAX_RIGHT = 460;
 const DEFAULT_RIGHT = 310;
 
-const MIN_TOP_PCT = 25;
-const MAX_TOP_PCT = 65;
-const DEFAULT_TOP_PCT = 40;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -52,9 +46,7 @@ export interface ChatWorkspaceProps {
   groups: ChatGroup[];
   activeGroup?: ChatGroup;
   messages: ChatMessage[];
-  contextItems: AgentContextTelemetry[];
   activities: AgentActivityLog[];
-  warnings: WarningNoteItem[];
   agentProfiles: Record<string, AgentProfileConfig>;
   onSelectGroup: (groupId: string) => void;
   onCreateGroupFromFolder: (name: string, directoryPath: string) => void;
@@ -69,16 +61,13 @@ export interface ChatWorkspaceProps {
   onDeleteGroup: (groupId: string) => void;
   onPlanDecision: (planId: string, decision: "approve" | "revise") => void;
   onTerminalDecision: (execId: string, decision: "approve" | "reject") => void;
-  onCompactContext: (agentId?: string) => void;
 }
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   groups,
   activeGroup,
   messages,
-  contextItems,
   activities,
-  warnings,
   agentProfiles,
   onSelectGroup,
   onCreateGroupFromFolder,
@@ -89,7 +78,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onDeleteGroup,
   onPlanDecision,
   onTerminalDecision,
-  onCompactContext,
 }) => {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [groupPendingDelete, setGroupPendingDelete] = useState<ChatGroup | null>(null);
@@ -99,10 +87,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [rightWidth, setRightWidth] = useState(() =>
     readNumber(RIGHT_WIDTH_KEY, DEFAULT_RIGHT, MIN_RIGHT, MAX_RIGHT),
   );
-  const [telemetryTopPct, setTelemetryTopPct] = useState(() =>
-    readNumber(TELEMETRY_TOP_KEY, DEFAULT_TOP_PCT, MIN_TOP_PCT, MAX_TOP_PCT),
-  );
-  const [activeDrag, setActiveDrag] = useState<null | "left" | "right" | "telemetry">(null);
+  const [logsHidden, setLogsHidden] = useState(() => window.innerWidth < 1280);
+  const [activeDrag, setActiveDrag] = useState<null | "left" | "right">(null);
 
   useEffect(() => {
     try {
@@ -119,14 +105,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       // ignore storage errors
     }
   }, [rightWidth]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(TELEMETRY_TOP_KEY, String(Math.round(telemetryTopPct)));
-    } catch {
-      // ignore storage errors
-    }
-  }, [telemetryTopPct]);
 
   const startLeftResize = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -180,35 +158,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     [rightWidth],
   );
 
-  const startTelemetryVerticalResize = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>, container: HTMLElement | null) => {
-      if (!container) return;
-      e.preventDefault();
-      const rect = container.getBoundingClientRect();
-      if (rect.height <= 0) return;
-      setActiveDrag("telemetry");
-      document.body.style.cursor = "row-resize";
-      document.body.style.userSelect = "none";
-
-      const onMove = (moveEvent: PointerEvent) => {
-        const pct = ((moveEvent.clientY - rect.top) / rect.height) * 100;
-        setTelemetryTopPct(clamp(pct, MIN_TOP_PCT, MAX_TOP_PCT));
-      };
-      const onUp = () => {
-        setActiveDrag(null);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-    },
-    [],
-  );
-
   return (
-    <div className="flex h-full min-w-0 flex-1 overflow-hidden">
+    <div className="relative flex h-full min-w-0 flex-1 overflow-hidden">
       {/* Left Column (Resizable 200-360px, Collapsible) */}
       <GroupListPanel
         groups={groups}
@@ -251,6 +202,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               onStop={onStop}
               onClearChat={onClearChat}
               onRequestDeleteGroup={setGroupPendingDelete}
+              logsHidden={logsHidden}
+              onToggleLogs={() => setLogsHidden(v => !v)}
             />
 
             <MessageStream
@@ -298,32 +251,28 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         )}
       </main>
 
-      {/* Vertical Splitter: Center Chat <-> Right Telemetry */}
-      <div
+      {!logsHidden && <div
         role="separator"
         aria-orientation="vertical"
-        aria-label="Ubah lebar panel telemetri"
+        aria-label="Ubah lebar panel Log Tool"
         onPointerDown={startRightResize}
         className={[
-          "group relative z-10 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-[var(--accent-primary)]/20 transition-colors select-none touch-none",
+          "group relative z-10 hidden xl:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-[var(--accent-primary)]/20 transition-colors select-none touch-none",
           activeDrag === "right" ? "bg-[var(--accent-primary)]/30" : "",
         ].join(" ")}
       >
         <span className="h-10 w-0.5 rounded-full bg-transparent group-hover:bg-[var(--accent-primary)] transition-colors" />
-      </div>
+      </div>}
 
-      {/* Right Column (Resizable 260-460px, Split Top/Bottom 25%-65%) */}
-      <TelemetryPanel
-        contextItems={contextItems}
+      {!logsHidden && <ToolLogPanel
+        messages={messages}
         activities={activities}
-        warnings={warnings}
         agentProfiles={agentProfiles}
         width={rightWidth}
-        topHeightPct={telemetryTopPct}
-        isResizing={activeDrag === "right" || activeDrag === "telemetry"}
-        onStartVerticalSplitResize={startTelemetryVerticalResize}
-        onCompact={onCompactContext}
-      />
+        onHide={() => setLogsHidden(true)}
+        onTerminalDecision={onTerminalDecision}
+      />}
+      {!activeGroup && logsHidden && <button type="button" aria-label="Tampilkan Log Tool" onClick={() => setLogsHidden(false)} className="absolute right-3 top-3 rounded p-2 text-[var(--text-muted)]"><PanelRightOpen className="h-4 w-4" /></button>}
 
       {/* Confirmation Modal: Hapus Proyek dari Chat (NEVER deletes disk files) */}
       <Modal

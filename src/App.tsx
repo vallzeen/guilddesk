@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Radio } from "lucide-react";
 import type {
   AgentActivityLog,
-  AgentContextTelemetry,
   AgentProfileConfig,
   AttachmentItem,
   ChatGroup,
@@ -10,14 +9,12 @@ import type {
   EngineWsEvent,
   ExecutionMode,
   NavPage,
-  WarningNoteItem,
 } from "../shared/protocol";
 import { NavigationRail, type ThemeMode } from "./components/NavigationRail";
 import { ChatWorkspace } from "./features/chat/ChatWorkspace";
 import {
   GROUP_GRADIENTS,
   computeInitials,
-  createZeroContextTelemetry,
 } from "./features/chat/constants";
 import { AgentsPage } from "./features/management/AgentsPage";
 import { ModelsPage } from "./features/management/ModelsPage";
@@ -35,7 +32,6 @@ import {
   fetchAgents,
   fetchGroupMessages,
   fetchGroups,
-  fetchGroupWarnings,
   upsertGroup,
 } from "./lib/engineApi";
 import { useGuildSocket } from "./lib/useGuildSocket";
@@ -87,14 +83,8 @@ export function App() {
   const [activeGroupId, setActiveGroupId] = useState<string>("");
   const [messagesByGroup, setMessagesByGroup] =
     useState<Record<string, ChatMessage[]>>({});
-  const [contextByGroup, setContextByGroup] = useState<
-    Record<string, AgentContextTelemetry[]>
-  >({});
   const [activitiesByGroup, setActivitiesByGroup] = useState<
     Record<string, AgentActivityLog[]>
-  >({});
-  const [warningsByGroup, setWarningsByGroup] = useState<
-    Record<string, WarningNoteItem[]>
   >({});
   const [agentProfiles, setAgentProfiles] = useState<
     Record<string, AgentProfileConfig>
@@ -124,15 +114,7 @@ export function App() {
       const { [groupId]: _removed, ...rest } = prev;
       return rest;
     });
-    setContextByGroup((prev) => {
-      const { [groupId]: _removed, ...rest } = prev;
-      return rest;
-    });
     setActivitiesByGroup((prev) => {
-      const { [groupId]: _removed, ...rest } = prev;
-      return rest;
-    });
-    setWarningsByGroup((prev) => {
       const { [groupId]: _removed, ...rest } = prev;
       return rest;
     });
@@ -141,6 +123,14 @@ export function App() {
   const handleEngineEvent = useCallback(
     (event: EngineWsEvent) => {
       switch (event.type) {
+        case 'run:status': {
+          setGroups(prev => prev.map(g => g.id === event.groupId ? { ...g, runStatus: event.status } : g));
+          if (event.status !== 'running') {
+            setActivitiesByGroup(prev => ({ ...prev, [event.groupId]: (prev[event.groupId] ?? []).map(a => ({ ...a, status: 'idle' })) }));
+            setMessagesByGroup(prev => ({ ...prev, [event.groupId]: (prev[event.groupId] ?? []).map(m => ({ ...m, isStreaming: false })) }));
+          }
+          break;
+        }
         case "message:upsert": {
           const msg = event.message;
           setMessagesByGroup((prev) => {
@@ -187,10 +177,6 @@ export function App() {
             ...prev,
             [event.groupId]: [],
           }));
-          setContextByGroup((prev) => ({
-            ...prev,
-            [event.groupId]: createZeroContextTelemetry(),
-          }));
           setActivitiesByGroup((prev) => ({
             ...prev,
             [event.groupId]: [],
@@ -201,6 +187,7 @@ export function App() {
                 ? {
                     ...g,
                     planApproved: false,
+                    runStatus: 'idle',
                     lastMessagePreview: "Obrolan dibersihkan",
                     unreadCount: 0,
                   }
@@ -258,21 +245,6 @@ export function App() {
           break;
         }
 
-        case "telemetry:context": {
-          setContextByGroup((prev) => {
-            const base = prev[event.groupId] ?? createZeroContextTelemetry();
-            const map = new Map(base.map((item) => [item.agentId, item]));
-            for (const incoming of event.items) {
-              map.set(incoming.agentId, incoming);
-            }
-            return {
-              ...prev,
-              [event.groupId]: [...map.values()],
-            };
-          });
-          break;
-        }
-
         case "telemetry:activity": {
           const item = event.item;
           setActivitiesByGroup((prev) => {
@@ -286,16 +258,8 @@ export function App() {
           break;
         }
 
+        case "telemetry:context":
         case "telemetry:warning": {
-          const item = event.item;
-          setWarningsByGroup((prev) => {
-            const list = prev[item.groupId] ?? [];
-            const filtered = list.filter((w) => w.id !== item.id);
-            return {
-              ...prev,
-              [item.groupId]: [item, ...filtered].slice(0, 50),
-            };
-          });
           break;
         }
 
@@ -363,21 +327,12 @@ export function App() {
   useEffect(() => {
     if (!activeGroupId) return;
     let active = true;
-    void Promise.all([
-      fetchGroupMessages(activeGroupId),
-      fetchGroupWarnings(activeGroupId),
-    ]).then(([remoteMessages, remoteWarnings]) => {
+    void fetchGroupMessages(activeGroupId).then((remoteMessages) => {
       if (!active) return;
-      if (remoteMessages && remoteMessages.length > 0) {
+      if (remoteMessages) {
         setMessagesByGroup((prev) => ({
           ...prev,
           [activeGroupId]: remoteMessages,
-        }));
-      }
-      if (remoteWarnings && remoteWarnings.length > 0) {
-        setWarningsByGroup((prev) => ({
-          ...prev,
-          [activeGroupId]: remoteWarnings,
         }));
       }
     });
@@ -442,10 +397,6 @@ export function App() {
           createdAt: new Date().toISOString(),
         },
       ],
-    }));
-    setContextByGroup((prev) => ({
-      ...prev,
-      [newId]: createZeroContextTelemetry(),
     }));
   };
 
@@ -555,10 +506,6 @@ export function App() {
       void clearGroupMessages(groupId);
     }
     setMessagesByGroup((prev) => ({ ...prev, [groupId]: [] }));
-    setContextByGroup((prev) => ({
-      ...prev,
-      [groupId]: createZeroContextTelemetry(),
-    }));
     setActivitiesByGroup((prev) => ({ ...prev, [groupId]: [] }));
     setGroups((prev) =>
       prev.map((g) =>
@@ -647,22 +594,8 @@ export function App() {
     });
   };
 
-  const handleCompactContext = (agentId?: string) => {
-    if (!activeGroup) return;
-    sendEvent({
-      type: "context:compact",
-      groupId: activeGroup.id,
-      agentId,
-    });
-  };
-
-  const zeroContext = useMemo(() => createZeroContextTelemetry(), []);
   const activeMessages = activeGroup ? (messagesByGroup[activeGroup.id] ?? []) : [];
-  const activeContext = activeGroup
-    ? (contextByGroup[activeGroup.id] ?? zeroContext)
-    : zeroContext;
   const activeActivities = activeGroup ? (activitiesByGroup[activeGroup.id] ?? []) : [];
-  const activeWarnings = activeGroup ? (warningsByGroup[activeGroup.id] ?? []) : [];
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -683,9 +616,7 @@ export function App() {
           groups={groups}
           activeGroup={activeGroup}
           messages={activeMessages}
-          contextItems={activeContext}
           activities={activeActivities}
-          warnings={activeWarnings}
           agentProfiles={agentProfiles}
           onSelectGroup={handleSelectGroup}
           onCreateGroupFromFolder={handleCreateGroupFromFolder}
@@ -696,7 +627,6 @@ export function App() {
           onDeleteGroup={handleDeleteGroup}
           onPlanDecision={handlePlanDecision}
           onTerminalDecision={handleTerminalDecision}
-          onCompactContext={handleCompactContext}
         />
       ) : (
         <main className="main-panel flex-1 overflow-y-auto">

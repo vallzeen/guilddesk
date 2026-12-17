@@ -206,6 +206,11 @@ test('REST and WebSocket bridge stream replies, gate terminal commands and stop 
   await wait(event => event.type === 'terminal:output' && event.execId === reviewPending.id && event.stream === 'stdout' && event.chunk.includes('789'));
   assert.equal((await terminal('success', reviewPending.id)).exitCode, 0);
   await wait(event => event.type === 'notify:sound' && event.reason === 'agent_reply');
+  const reviewerLog = engine.db.messages.forGroup(group.id).find(message => message.terminalExecution?.id === reviewPending.id);
+  assert.equal(reviewerLog?.toolLog?.status, 'ok');
+  assert.ok(reviewerLog?.toolLog?.durationMs !== undefined);
+  const reloaded = await (await fetch(`http://${base}/api/groups/${group.id}/messages`)).json();
+  assert.ok(reloaded.some((message: { tokenUsage?: { lastRequest?: { promptTokens: number } } }) => message.tokenUsage?.lastRequest?.promptTokens === 30));
 
   send({ type: 'chat:send', groupId: group.id, content: 'terminal rejection', mentions: ['@coder'], attachments: [] });
   const rejected = await terminal('waiting_approval');
@@ -572,9 +577,10 @@ test('chat:clear WS and DELETE /api/groups/:groupId/messages clear history and p
     rmSync(directory, { recursive: true, force: true });
   });
 
-  const group = { ...groupFor(directory), planApproved: true };
+  const group: ChatGroup = { ...groupFor(directory), planApproved: true, runStatus: 'stopped' };
   engine.db.groups.save(group);
   engine.db.models.save(modelFor('http://127.0.0.1:1234/v1'));
+  engine.db.warnings.save({ id: 'warning', groupId: group.id, sourceAgentId: 'security', severity: 'warning', title: 'Lama', description: 'Lama', createdAt: new Date().toISOString() });
   engine.db.messages.save({
     id: 'msg-clear-1',
     groupId: group.id,
@@ -602,6 +608,8 @@ test('chat:clear WS and DELETE /api/groups/:groupId/messages clear history and p
   assert.deepEqual(cleared, { type: 'chat:cleared', groupId: group.id });
   assert.equal(engine.db.messages.forGroup(group.id).length, 0);
   assert.equal(engine.db.groups.get(group.id)?.planApproved, false);
+  assert.equal(engine.db.groups.get(group.id)?.runStatus, 'idle');
+  assert.equal(engine.db.warnings.forGroup(group.id).length, 0);
   assert.equal(engine.db.agents.list().length, 7);
   assert.equal(engine.db.models.list().length, 1);
 
@@ -617,6 +625,7 @@ test('chat:clear WS and DELETE /api/groups/:groupId/messages clear history and p
   const delRes = await fetch(`http://${base}/api/groups/${group.id}/messages`, { method: 'DELETE' });
   assert.equal(delRes.status, 200);
   assert.equal(engine.db.messages.forGroup(group.id).length, 0);
+  assert.deepEqual(await (await fetch(`http://${base}/api/groups/${group.id}/messages`)).json(), []);
 });
 
 

@@ -74,7 +74,7 @@ test('manual builder tidak dapat write/terminal sebelum approval walaupun auto a
   const engine = new GuildEngine({ repository: f.repository, tools: f.tools, model, emit() {} });
   await engine.handle({ type: 'chat:send', groupId: 'g', content: '@coder tulis sekarang', mentions: [], attachments: [] });
   assert.equal(f.tools.requests.length, 0);
-  assert.ok((await f.repository.listMessages('g')).some((message) => /denied/i.test(message.content)));
+  assert.ok((await f.repository.listMessages('g')).some((message) => /denied/i.test(message.toolLog?.detail ?? '')));
   assert.equal(model.requests.some((request) => request.agent.role === 'frontend'), false);
 });
 
@@ -164,7 +164,7 @@ test('HTTP SSE -> function read_file -> injected tool -> protocol events dan con
     assert.equal(f.tools.requests.length, 1);
     assert.equal(calls, 2);
     assert.ok(events.some((event) => event.type === 'message:chunk' && event.delta.includes('Hasil file')));
-    assert.ok((await f.repository.listMessages('g')).some((message) => message.content.includes('fixture README')));
+    assert.ok((await f.repository.listMessages('g')).some((message) => message.toolLog?.detail.includes('fixture README')));
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -422,7 +422,7 @@ test('runAgent reuses single bubble across tool loops, caps repeated identical e
   });
 
   assert.match(capturedSystem, /Direktori proyek saat ini masih KOSONG/);
-  assert.equal(round, 2);
+  assert.equal(round, 4);
   const agentBubbles = (await f.repository.listMessages('g')).filter((m) => m.senderType === 'agent');
   assert.equal(agentBubbles.length, 0);
 
@@ -604,10 +604,10 @@ test('chat approval transitions planning -> execution, exposes role tools in Saf
 
   assert.equal((await f.repository.getGroup('g'))?.planApproved, true);
   assert.deepEqual(seenTools.coder, ['list_files', 'read_file', 'search_text', 'write_file', 'patch_file', 'run_terminal']);
-  const toolLog = (await f.repository.listMessages('g')).find((m) => m.content.startsWith('Tool write_file:'));
-  assert.ok(toolLog);
-  assert.match(toolLog.content, /"lines":/);
-  assert.doesNotMatch(toolLog.content, /line1/);
+  const toolLog = (await f.repository.listMessages('g')).find((m) => m.toolLog?.tool === 'write_file');
+  assert.ok(toolLog?.toolLog);
+  assert.match(toolLog.toolLog.detail, /"lines":/);
+  assert.doesNotMatch(toolLog.toolLog.detail, /line1/);
 });
 
 

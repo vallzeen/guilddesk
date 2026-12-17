@@ -1,16 +1,45 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createFsSandbox } from '../tools/fsSandbox.ts';
-import { CANONICAL_ROLES, functionsFor, parseTool, toolAllowed } from './toolPolicy.ts';
+import { argumentsObject, CANONICAL_ROLES, functionsFor, parseTool, toolAllowed } from './toolPolicy.ts';
 import { TerminalRunner, terminalEnvironmentContext, terminalFailureHint } from '../tools/terminalRunner.ts';
 import { GuildEngine } from './guildEngine.ts';
 import { call, fixtures, reply } from './testFixtures.ts';
 import { openDatabase } from '../db/index.ts';
 import { ContextManager } from '../tools/contextManager.ts';
 import { createWorkspaceToolPort } from './ports.ts';
+
+test('patch_file matches LF against CRLF, preserves endings, rejects missing and ambiguous targets', async t => {
+  const directoryPath = mkdtempSync(path.join(tmpdir(), 'guilddesk-patch-'));
+  t.after(() => rmSync(directoryPath, { recursive: true, force: true }));
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  const tools = createWorkspaceToolPort({ db, terminal: new TerminalRunner(() => {}), contextManager: new ContextManager(db, () => {}) });
+  const target = path.join(directoryPath, 'app.txt');
+  const context = { cwd: directoryPath, groupId: 'g', signal: new AbortController().signal, onOutput() {} };
+  writeFileSync(target, 'one\r\ntwo\r\nthree\r\n');
+  await tools.execute({ name: 'patch_file', path: target, search: 'one\ntwo', replace: 'first\nsecond' }, context);
+  assert.equal(readFileSync(target, 'utf8'), 'first\r\nsecond\r\nthree\r\n');
+  await assert.rejects(tools.execute({ name: 'patch_file', path: target, search: 'missing', replace: '' }, context),
+    (error: any) => error.errorCode === 'target_not_found' && /baris file: 4.*read_file/.test(error.message));
+  writeFileSync(target, 'same\nsame\n');
+  await assert.rejects(tools.execute({ name: 'patch_file', path: target, search: 'same', replace: '' }, context),
+    (error: any) => error.errorCode === 'ambiguous_match' && /2 lokasi/.test(error.message));
+  assert.equal(readFileSync(target, 'utf8'), 'same\nsame\n');
+  await assert.rejects(tools.execute({ name: 'patch_file', path: `${target}.missing`, search: 'x', replace: '' }, context),
+    (error: any) => error.errorCode === 'file_not_found' && /ENOENT/.test(error.message));
+  assert.throws(() => parseTool('patch_file', { path: 'app.txt', search: '', replace: '' }, directoryPath),
+    (error: any) => error.errorCode === 'invalid_arguments' && /search/.test(error.message));
+  for (const raw of ['{broken', 'null', '[]']) {
+    assert.throws(() => argumentsObject(raw), (error: any) => error.errorCode === 'invalid_arguments');
+  }
+  await assert.rejects(tools.execute({ name: 'patch_file', path: target, search: 'same\nsame', replace: 'x'.repeat(1024 * 1024 + 1) }, context),
+    (error: any) => error.errorCode === 'fs_write_error' && /IO_ERROR.*read_file/.test(error.message));
+  assert.equal(readFileSync(target, 'utf8'), 'same\nsame\n');
+});
 
 test('search_text reaches the real workspace adapter in planning without approval and in execution', async t => {
   const directoryPath = mkdtempSync(path.join(tmpdir(), 'guilddesk-search-adapter-'));

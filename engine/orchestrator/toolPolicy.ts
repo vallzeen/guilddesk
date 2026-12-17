@@ -7,19 +7,19 @@ import { terminalEnvironmentContext } from '../tools/terminalRunner.ts';
 export type Phase = 'planning' | 'execution' | 'audit' | 'review' | 'summary';
 
 export class OrchestratorError extends Error {
-  constructor(message: string) { super(message); this.name = 'OrchestratorError'; }
+  constructor(message: string, readonly errorCode?: string) { super(message); this.name = 'OrchestratorError'; }
 }
 
 export function text(record: Record<string, unknown>, key: string, allowEmpty = false): string {
   const value = record[key];
-  if (typeof value !== 'string' || (!allowEmpty && !value.trim())) throw new OrchestratorError(`Invalid argument: ${key}`);
+  if (typeof value !== 'string' || (!allowEmpty && !value.trim())) throw new OrchestratorError(`Invalid argument: ${key}`, 'invalid_arguments');
   return value;
 }
 
 export function argumentsObject(raw: string): Record<string, unknown> {
   let value: unknown;
-  try { value = JSON.parse(raw); } catch { throw new OrchestratorError('Invalid function arguments'); }
-  if (!isRecord(value)) throw new OrchestratorError('Invalid function arguments');
+  try { value = JSON.parse(raw); } catch { throw new OrchestratorError('Invalid function arguments', 'invalid_arguments'); }
+  if (!isRecord(value)) throw new OrchestratorError('Invalid function arguments', 'invalid_arguments');
   return value;
 }
 

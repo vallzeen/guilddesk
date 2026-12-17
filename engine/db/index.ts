@@ -245,11 +245,13 @@ export function openDatabase(filename: string) {
     transaction(() => {
       db.prepare("DELETE FROM messages WHERE json_extract(payload, '$.groupId') = ?").run(groupId);
       db.prepare('DELETE FROM context_snapshots WHERE group_id = ?').run(groupId);
+      db.prepare("DELETE FROM warnings WHERE json_extract(payload, '$.groupId') = ?").run(groupId);
       const group = groups.get(groupId);
       if (group) {
         groups.save({
           ...group,
           planApproved: false,
+          runStatus: 'idle',
           lastMessagePreview: 'Obrolan dibersihkan',
           lastMessageAt: new Date().toISOString(),
           unreadCount: 0,

@@ -30,6 +30,21 @@
   --status-danger: #ef4444;
 }
 
+.agent-bubble {
+  background: color-mix(in srgb, var(--agent-accent) 11%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--agent-accent) 32%, transparent);
+  border-left: 3px solid var(--agent-accent);
+}
+
+.tool-log-panel { width: var(--tool-panel-width); }
+@media (max-width: 1279px) {
+  .tool-log-panel { position: absolute; right: 0; top: 0; bottom: 0; z-index: 30; width: min(var(--tool-panel-width), 100%); box-shadow: -12px 0 32px #0003; }
+}
+
+[data-theme="light"] .agent-bubble {
+  background: color-mix(in srgb, var(--agent-accent) 8%, var(--bg-surface));
+}
+
 [data-theme="light"] {
   color-scheme: light;
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;

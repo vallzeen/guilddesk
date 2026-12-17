@@ -1,5 +1,5 @@
 import React from "react";
-import { Eraser, PanelLeftOpen, Square, Trash2 } from "lucide-react";
+import { Eraser, PanelLeftOpen, PanelRightOpen, Square, Trash2 } from "lucide-react";
 import type {
   AgentProfileConfig,
   ChatGroup,
@@ -17,6 +17,8 @@ export interface ChatHeaderProps {
   onStop: () => void;
   onClearChat: () => void;
   onRequestDeleteGroup: (group: ChatGroup) => void;
+  logsHidden: boolean;
+  onToggleLogs: () => void;
 }
 
 export const ChatHeader: React.FC<ChatHeaderProps> = ({
@@ -28,6 +30,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onStop,
   onClearChat,
   onRequestDeleteGroup,
+  logsHidden,
+  onToggleLogs,
 }) => {
   const isAutoRun = group.executionMode === "auto";
 
@@ -184,11 +188,13 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             variant="danger"
             size="sm"
             onClick={onStop}
+            disabled={group.runStatus !== 'running'}
             className="px-2.5 font-semibold"
           >
             <Square className="h-3 w-3 fill-current" />
             <span>Stop</span>
           </Button>
+          <Button variant="ghost" size="icon" onClick={onToggleLogs} aria-label={logsHidden ? 'Tampilkan Log Tool' : 'Sembunyikan Log Tool'} aria-expanded={!logsHidden} className="h-8 w-8"><PanelRightOpen className="h-4 w-4" /></Button>
         </div>
       </div>
     </header>

@@ -79,6 +79,7 @@ export interface ChatGroup {
   unreadCount: number;
   executionMode: ExecutionMode;
   planApproved: boolean;
+  runStatus?: 'running' | 'idle' | 'stopped';
 }
 
 export interface AttachmentItem {
@@ -113,6 +114,33 @@ export interface FileDiffSummary {
   deletions: number;
 }
 
+export interface MessageTokenUsage {
+  system: number;
+  context: number;
+  buffer: number;
+  output: number;
+  total: number;
+  contextWindow: number;
+  estimated?: boolean;
+  /** Request terakhir, terpisah dari akumulasi biaya seluruh putaran pada bubble. */
+  lastRequest?: {
+    modelConfigId: string;
+    modelId: string;
+    promptTokens: number;
+    outputTokens: number;
+    estimatedPromptTokens: number;
+  };
+}
+
+export interface ToolLogEntry {
+  tool: string;
+  target?: string;
+  status: 'running' | 'ok' | 'error' | 'rejected' | 'info';
+  detail: string;
+  durationMs?: number;
+  errorCode?: string;
+}
+
 export interface ChatMessage {
   id: string;
   groupId: string;
@@ -126,6 +154,9 @@ export interface ChatMessage {
   fileDiffs?: FileDiffSummary[];
   createdAt: string;
   isStreaming?: boolean;
+  tokenUsage?: MessageTokenUsage;
+  toolLog?: ToolLogEntry;
+  fatal?: boolean;
 }
 
 export interface AgentContextTelemetry {
@@ -188,6 +219,7 @@ export type ClientWsEvent =
   | { type: 'model:test'; config: ModelProviderConfig };
 
 export type EngineWsEvent =
+  | { type: 'run:status'; groupId: string; status: 'running' | 'idle' | 'stopped' }
   | { type: 'message:upsert'; message: ChatMessage }
   | { type: 'message:delete'; groupId: string; messageId: string }
   | { type: 'chat:cleared'; groupId: string }

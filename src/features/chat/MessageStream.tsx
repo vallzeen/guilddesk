@@ -42,7 +42,7 @@ interface ParsedToolLog {
   detailText: string;
 }
 
-function parseToolLogMessage(content: string): ParsedToolLog | null {
+export function parseToolLogMessage(content: string): ParsedToolLog | null {
   const match = /^Tool\s+([a-zA-Z0-9_.-]+):\s*([\s\S]+)$/.exec(content.trim());
   if (!match) return null;
   const toolName = match[1];
@@ -93,7 +93,7 @@ function parseToolLogMessage(content: string): ParsedToolLog | null {
   }
 }
 
-const ToolLogCard: React.FC<{ parsed: ParsedToolLog }> = ({ parsed }) => {
+export const ToolLogCard: React.FC<{ parsed: ParsedToolLog }> = ({ parsed }) => {
   const [expanded, setExpanded] = useState(false);
 
   const statusLabel =
@@ -109,7 +109,7 @@ const ToolLogCard: React.FC<{ parsed: ParsedToolLog }> = ({ parsed }) => {
       : "text-[var(--status-success)]";
 
   return (
-    <div className="mx-auto w-full max-w-[88%] min-w-0">
+    <div className="w-full min-w-0">
       <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/90">
         <button
           type="button"
@@ -249,7 +249,7 @@ const PlanApprovalCard: React.FC<{
   );
 };
 
-const TerminalExecutionCard: React.FC<{
+export const TerminalExecutionCard: React.FC<{
   exec: TerminalExecution;
   onDecide: (decision: "approve" | "reject") => void;
 }> = ({ exec, onDecide }) => {
@@ -322,7 +322,7 @@ const TerminalExecutionCard: React.FC<{
   );
 };
 
-const FileDiffCard: React.FC<{ diffs: FileDiffSummary[] }> = ({ diffs }) => {
+export const FileDiffCard: React.FC<{ diffs: FileDiffSummary[] }> = ({ diffs }) => {
   const totalAdd = diffs.reduce((acc, d) => acc + d.additions, 0);
   const totalDel = diffs.reduce((acc, d) => acc + d.deletions, 0);
 
@@ -391,6 +391,14 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
   onTerminalDecision,
 }) => {
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const visibleMessages = messages.filter(msg => {
+    if (msg.senderType === 'user') return true;
+    if (msg.terminalExecution) return msg.terminalExecution.status === 'waiting_approval';
+    if (msg.toolLog || parseToolLogMessage(msg.content)) return false;
+    if (msg.fileDiffs?.length) return false;
+    if (msg.senderType === 'system') return msg.fatal || /^(?:Gagal merespons:|Operation failed|.*(?:fatal|tidak dapat melanjutkan))/i.test(msg.content);
+    return Boolean(msg.content.trim() || msg.isStreaming || msg.planProposal?.status === 'pending');
+  });
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -398,7 +406,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
 
   return (
     <div className="flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-4 py-4 space-y-3.5">
-      {messages.length === 0 ? (
+      {visibleMessages.length === 0 ? (
         <div className="flex h-full flex-col items-center justify-center text-center px-6">
           <p className="text-sm font-semibold text-[var(--text-primary)]">
             Belum ada percakapan di grup ini
@@ -410,12 +418,8 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
           </p>
         </div>
       ) : (
-        messages.map((msg) => {
+        visibleMessages.map((msg) => {
           if (msg.senderType === "system") {
-            const parsedTool = parseToolLogMessage(msg.content);
-            if (parsedTool) {
-              return <ToolLogCard key={msg.id} parsed={parsedTool} />;
-            }
             return (
               <div key={msg.id} className="flex justify-center min-w-0">
                 <span className="max-w-full rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] text-[var(--text-muted)] [overflow-wrap:anywhere]">
@@ -486,7 +490,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                 />
               </div>
 
-              <div className="max-w-[82%] min-w-0 overflow-hidden rounded-2xl rounded-tl-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-xs">
+              <div style={{ '--agent-accent': agentColor } as React.CSSProperties} className="agent-bubble max-w-[90%] sm:max-w-[82%] min-w-0 overflow-hidden rounded-2xl rounded-tl-sm px-3.5 py-2.5 shadow-xs">
                 {/* Colored Agent Name Header */}
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -524,7 +528,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       {bodyText && <MarkdownMessage content={bodyText} />}
                       {handoffTarget && (
                         <div className="mt-2">
-                          <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-primary)]/10 px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-primary)]">
+                          <span style={{ color: agentColor, borderColor: 'color-mix(in srgb, var(--agent-accent) 32%, transparent)', background: 'color-mix(in srgb, var(--agent-accent) 10%, transparent)' }} className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium">
                             <span>→ diserahkan ke</span>
                             <span className="font-mono font-semibold">
                               {handoffTarget}
@@ -537,7 +541,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                 })()}
 
                 {/* Plan Approval Gate Card */}
-                {msg.planProposal && (
+                {msg.planProposal?.status === 'pending' && (
                   <PlanApprovalCard
                     plan={msg.planProposal}
                     onDecide={(decision) =>
@@ -556,14 +560,10 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                   />
                 )}
 
-                {/* File Diff Summary Card */}
-                {msg.fileDiffs && msg.fileDiffs.length > 0 && (
-                  <FileDiffCard diffs={msg.fileDiffs} />
-                )}
-
                 {/* Bottom-right timestamp */}
-                <div className="mt-1.5 flex justify-end text-[10px] text-[var(--text-muted)] font-mono-num">
-                  {formatClock(msg.createdAt)}
+                <div className="mt-1.5 flex items-center justify-end gap-2 text-[10px] text-[var(--text-muted)] font-mono-num">
+                  {msg.tokenUsage && !msg.terminalExecution && <TokenFooter usage={msg.tokenUsage} />}
+                  <span>{formatClock(msg.createdAt)}</span>
                 </div>
               </div>
             </div>
@@ -574,3 +574,14 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     </div>
   );
 };
+
+const number = (value: number) => value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value);
+
+function TokenFooter({ usage }: { usage: NonNullable<ChatMessage['tokenUsage']> }) {
+  const occupancy = usage.lastRequest ? usage.lastRequest.promptTokens + usage.lastRequest.outputTokens : usage.total;
+  const detail = `${usage.estimated ? 'Estimasi • ' : ''}Sys: ${usage.system} · Ctx: ${usage.context} · Buf: ${usage.buffer} · Output: ${usage.output} · Total: ${usage.total} (akumulasi pesan) · contextWindow: ${usage.contextWindow} · ${(occupancy / Math.max(1, usage.contextWindow) * 100).toFixed(1)}% (${usage.lastRequest ? 'konteks request terakhir' : 'akumulasi pesan'})`;
+  return <details className="relative text-right">
+    <summary title={detail} className="cursor-pointer list-none rounded px-1 hover:bg-[var(--bg-elevated)] focus-visible:outline-2 focus-visible:outline-[var(--agent-accent)]">{usage.estimated ? '~' : ''}{number(usage.total)} token</summary>
+    <div role="note" className="mt-1 max-w-64 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 text-left text-[11px] leading-relaxed">{detail}</div>
+  </details>;
+}

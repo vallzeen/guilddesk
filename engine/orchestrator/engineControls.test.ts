@@ -151,14 +151,17 @@ test('planning, audit dan final summary dispatcher menolak mutation meskipun mod
   await engine.handle({ type: 'plan:decide', groupId: 'g', planId, decision: 'approve' });
   assert.equal(f.tools.requests.filter((item) => item.request.name === 'write_file').length, 0);
   assert.equal(f.tools.requests.filter((item) => item.request.name === 'run_terminal').length, 1);
-  assert.equal((await f.repository.listMessages('g')).filter((message) => message.content.includes('denied')).length, 3);
+  assert.equal((await f.repository.listMessages('g')).filter((message) => message.toolLog?.detail.includes('denied')).length, 3);
 });
 
-test('bounded loop menolak agent yang terus meminta tool; semua pesan selesai streaming', async () => {
+test('bounded loop menutup sekali tanpa tool; semua pesan selesai streaming', async () => {
   const f = fixtures();
   const model = new ScriptModel((request) => request.agent.role === 'product' ? reply('', [call('read_file', { path: 'README.md' })]) : undefined);
   const engine = new GuildEngine({ repository: f.repository, tools: f.tools, model, maxToolRounds: 2, emit() {} });
-  await assert.rejects(engine.handle({ type: 'chat:send', groupId: 'g', content: '@product baca', mentions: [], attachments: [] }), /limit/);
+  await engine.handle({ type: 'chat:send', groupId: 'g', content: '@product baca', mentions: [], attachments: [] });
+  const productCalls = model.requests.filter(request => request.agent.role === 'product');
+  assert.equal(productCalls.length, 3);
+  assert.equal(productCalls.at(-1)!.functions.length, 0);
   assert.equal(f.tools.requests.length, 2);
   assert.ok((await f.repository.listMessages('g')).every((message) => !message.isStreaming));
 });
