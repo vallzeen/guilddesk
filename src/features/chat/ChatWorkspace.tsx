@@ -265,6 +265,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       </div>}
 
       {!logsHidden && <ToolLogPanel
+        groupId={activeGroup?.id}
         messages={messages}
         activities={activities}
         agentProfiles={agentProfiles}

@@ -36,7 +36,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const isAutoRun = group.executionMode === "auto";
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
+    <header className="flex h-[var(--chat-header-height)] shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
       {/* Left: Expand button (when collapsed) + Group avatar + Group name + "7 agents aktif" */}
       <div className="flex min-w-0 items-center gap-2.5">
         {sidebarCollapsed && (
