@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, FolderPlus, PanelLeftClose } from "lucide-react";
+import { FolderOpen, FolderPlus, PanelLeftClose, Trash2 } from "lucide-react";
 import type { ChatGroup } from "../../../shared/protocol";
 import { Button, Modal, Tooltip } from "../../components/ui";
 
@@ -13,6 +13,7 @@ export interface GroupListPanelProps {
   onToggleCollapse: () => void;
   onSelectGroup: (groupId: string) => void;
   onCreateGroupFromFolder: (name: string, directoryPath: string) => void;
+  onRequestDeleteGroup: (group: ChatGroup) => void;
 }
 
 export const GroupListPanel: React.FC<GroupListPanelProps> = ({
@@ -24,6 +25,7 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
   onToggleCollapse,
   onSelectGroup,
   onCreateGroupFromFolder,
+  onRequestDeleteGroup,
 }) => {
   const [modalOpen, setModalOpen] = useState(false);
   const [groupName, setGroupName] = useState("");
@@ -127,50 +129,70 @@ export const GroupListPanel: React.FC<GroupListPanelProps> = ({
             groups.map((group) => {
               const isActive = group.id === activeGroupId;
               return (
-                <button
+                <div
                   key={group.id}
-                  type="button"
-                  onClick={() => onSelectGroup(group.id)}
                   className={[
-                    "w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition-colors cursor-pointer min-w-0",
+                    "group/item relative flex items-center rounded-xl transition-colors min-w-0",
                     isActive
                       ? "bg-[var(--bg-elevated)] ring-1 ring-[var(--accent-primary)]/40"
                       : "hover:bg-[var(--bg-elevated)]/60",
                   ].join(" ")}
                 >
-                  {/* Round gradient avatar with group initials */}
-                  <div
-                    className={[
-                      "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-[13px] font-bold text-white shadow-xs",
-                      group.gradientClass,
-                    ].join(" ")}
+                  <button
+                    type="button"
+                    onClick={() => onSelectGroup(group.id)}
+                    className="flex flex-1 items-center gap-2.5 px-2.5 py-2.5 pr-9 text-left cursor-pointer min-w-0"
                   >
-                    {group.initials}
-                  </div>
-
-                  {/* Group name + last message preview + timestamp + unread badge */}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
-                        {group.name}
-                      </span>
-                      <span className="shrink-0 text-[12px] text-[var(--text-muted)] font-mono-num">
-                        {group.lastMessageAt}
-                      </span>
+                    {/* Round gradient avatar with group initials */}
+                    <div
+                      className={[
+                        "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-[13px] font-bold text-white shadow-xs",
+                        group.gradientClass,
+                      ].join(" ")}
+                    >
+                      {group.initials}
                     </div>
 
-                    <div className="mt-0.5 flex items-center justify-between gap-2">
-                      <p className="truncate text-[13px] text-[var(--text-muted)]">
-                        {group.lastMessagePreview}
-                      </p>
-                      {group.unreadCount > 0 && (
-                        <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent-primary)] px-1.5 text-[12px] font-bold text-white font-mono-num">
-                          {group.unreadCount > 99 ? "99+" : group.unreadCount}
+                    {/* Group name + last message preview + timestamp + unread badge */}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
+                          {group.name}
                         </span>
-                      )}
+                        <span className="shrink-0 text-[12px] text-[var(--text-muted)] font-mono-num">
+                          {group.lastMessageAt}
+                        </span>
+                      </div>
+
+                      <div className="mt-0.5 flex items-center justify-between gap-2">
+                        <p className="truncate text-[13px] text-[var(--text-muted)]">
+                          {group.lastMessagePreview}
+                        </p>
+                        {group.unreadCount > 0 && (
+                          <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent-primary)] px-1.5 text-[12px] font-bold text-white font-mono-num">
+                            {group.unreadCount > 99 ? "99+" : group.unreadCount}
+                          </span>
+                        )}
+                      </div>
                     </div>
+                  </button>
+
+                  <div className="absolute right-1.5 top-1/2 -translate-y-1/2 opacity-0 group-hover/item:opacity-100 focus-within:opacity-100 transition-opacity">
+                    <Tooltip content="Hapus proyek dari chat" side="right">
+                      <button
+                        type="button"
+                        aria-label={`Hapus proyek ${group.name} dari chat`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRequestDeleteGroup(group);
+                        }}
+                        className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--status-danger)]/15 hover:text-[var(--status-danger)] transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </Tooltip>
                   </div>
-                </button>
+                </div>
               );
             })
           )}

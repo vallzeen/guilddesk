@@ -59,6 +59,10 @@ export class ContextManager {
 
   private telemetry = new Map<string, Map<string, AgentContextTelemetry>>();
 
+  removeGroup(groupId: string) {
+    this.telemetry.delete(groupId);
+  }
+
   resetGroup(groupId: string) {
     this.telemetry.delete(groupId);
     const items: AgentContextTelemetry[] = this.db.agents.list().map((agent) => {

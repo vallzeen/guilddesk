@@ -609,3 +609,87 @@ test('chat approval transitions planning -> execution, exposes role tools in Saf
   assert.match(toolLog.content, /"lines":/);
   assert.doesNotMatch(toolLog.content, /line1/);
 });
+
+
+test('security Markdown audit parser accepts Indonesian format non-blocking and inline NEXT handoff chains @security -> @reviewer -> @lead', async () => {
+  const { parseDirectHandoff, parseSecurityAuditOutput } = await import('./guildEngine.ts');
+
+  assert.deepEqual(
+    parseDirectHandoff('KEPUTUSAN QA: [LULUS] -> NEXT: @lead'),
+    { target: 'lead', cleanedContent: 'KEPUTUSAN QA: [LULUS]' },
+  );
+  assert.deepEqual(
+    parseDirectHandoff('STATUS AUDIT: [AMAN] -> NEXT: @reviewer'),
+    { target: 'reviewer', cleanedContent: 'STATUS AUDIT: [AMAN]' },
+  );
+  assert.deepEqual(
+    parseDirectHandoff('Semua beres.\n**NEXT: @lead**'),
+    { target: 'lead', cleanedContent: 'Semua beres.' },
+  );
+  assert.equal(
+    parseDirectHandoff('Contoh di dalam blok kode:\n```txt\nNEXT: @lead\n```'),
+    undefined,
+  );
+  assert.equal(
+    parseDirectHandoff('Kita mengacu pada catatan @lead sebelumnya tanpa penanda akhir.'),
+    undefined,
+  );
+
+  const mdAudit = [
+    '### TEMUAN & SARAN PERBAIKAN (tidak ada temuan kritis/tinggi/sedang)',
+    '- **Rendah**: Pertimbangkan menambahkan header CSP tambahan untuk produksi.',
+    '',
+    'Tidak ditemukan celah keamanan yang memerlukan perbaikan sebelum lanjut ke tahap review.',
+    'STATUS AUDIT: [AMAN] -> NEXT: @reviewer',
+  ].join('\n');
+
+  const parsed = parseSecurityAuditOutput(mdAudit);
+  assert.equal(parsed.recognized, true);
+  assert.equal(parsed.status, 'safe');
+  assert.equal(parsed.findings.length, 1);
+  assert.equal(parsed.findings[0]!.severity, 'info');
+
+  const f = fixtures('auto');
+  await f.repository.saveGroup({ ...(await f.repository.getGroup('g'))!, planApproved: true });
+  const order: string[] = [];
+  const engine = new GuildEngine({
+    repository: f.repository,
+    tools: f.tools,
+    model: {
+      async complete(req, onDelta) {
+        order.push(req.agent.role);
+        if (req.agent.role === 'security') {
+          onDelta(mdAudit);
+          return reply(mdAudit);
+        }
+        if (req.agent.role === 'reviewer') {
+          const text = 'Seluruh skenario terverifikasi.\nKEPUTUSAN QA: [LULUS] -> NEXT: @lead';
+          onDelta(text);
+          return reply(text);
+        }
+        if (req.agent.role === 'lead') {
+          const text = 'Proyek selesai dan siap digunakan.\nNEXT: USER';
+          onDelta(text);
+          return reply(text);
+        }
+        return reply('OK');
+      },
+    },
+    emit() {},
+  });
+
+  await engine.handle({
+    type: 'chat:send',
+    groupId: 'g',
+    content: '@security audit proyek ini sekarang',
+    mentions: ['@security'],
+    attachments: [],
+  });
+
+  assert.deepEqual(order, ['security', 'reviewer', 'lead']);
+  const msgs = await f.repository.listMessages('g');
+  assert.equal(msgs.some((m) => /did not produce structured findings/i.test(m.content)), false);
+  const reviewerMsg = msgs.find((m) => m.agentId === 'reviewer');
+  assert.match(reviewerMsg?.content ?? '', /KEPUTUSAN QA: \[LULUS\]/);
+  assert.match(reviewerMsg?.content ?? '', /→ diserahkan ke @lead$/);
+});

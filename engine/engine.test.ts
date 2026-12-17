@@ -630,3 +630,75 @@ test('sandbox normalizes leading slash on Windows and returns File not found in 
   assert.deepEqual(files.list_dir('/'), [{ name: 'package.json', type: 'file' }]);
   assert.throws(() => files.read_file('/missing.json'), /File not found in workspace/);
 });
+
+
+test('deleteGroup removes only target group DB rows, preserves other group, and NEVER deletes project files on disk', async t => {
+  const { existsSync, readFileSync } = await import('node:fs');
+  const parent = mkdtempSync(join(tmpdir(), 'guilddesk-delgroup-'));
+  const dir1 = join(parent, 'proj-one');
+  const dir2 = join(parent, 'proj-two');
+  mkdirSync(dir1);
+  mkdirSync(dir2);
+  const keepFile = join(dir1, 'keep-me.txt');
+  writeFileSync(keepFile, 'do-not-delete', 'utf8');
+  const dbPath = join(parent, 'guilddesk.sqlite');
+
+  const engine = await startServer({ databasePath: dbPath, port: 0 });
+  t.after(async () => {
+    engine.server.closeAllConnections();
+    await engine.close();
+    rmSync(parent, { recursive: true, force: true });
+  });
+
+  const g1 = { ...groupFor(dir1), id: 'grp-one', name: 'Project One' };
+  const g2 = { ...groupFor(dir2), id: 'grp-two', name: 'Project Two' };
+  engine.db.groups.save(g1);
+  engine.db.groups.save(g2);
+  engine.db.messages.save({
+    id: 'm-g1', groupId: g1.id, senderType: 'user', content: 'Hello G1',
+    mentions: [], attachments: [], createdAt: new Date().toISOString(),
+  });
+  engine.db.messages.save({
+    id: 'm-g2', groupId: g2.id, senderType: 'user', content: 'Hello G2',
+    mentions: [], attachments: [], createdAt: new Date().toISOString(),
+  });
+  engine.db.warnings.save({
+    id: 'w-g1', groupId: g1.id, sourceAgentId: 'security', severity: 'info',
+    title: 'Note', description: 'Desc', createdAt: new Date().toISOString(),
+  });
+
+  const base = `127.0.0.1:${(engine.server.address() as AddressInfo).port}`;
+  const ws = new WebSocket(`ws://${base}/ws`);
+  await once(ws, 'open');
+  const deletedEventPromise = new Promise<EngineWsEvent>((resolve) => {
+    ws.on('message', (data) => {
+      const ev = JSON.parse(data.toString()) as EngineWsEvent;
+      if (ev.type === 'group:deleted') resolve(ev);
+    });
+  });
+
+  const res = await fetch(`http://${base}/api/groups/${g1.id}`, { method: 'DELETE' });
+  assert.equal(res.status, 200);
+  const body = await res.json() as { ok: boolean; groupId: string; filesDeleted: boolean };
+  assert.deepEqual(body, { ok: true, groupId: g1.id, filesDeleted: false });
+
+  const deletedEvent = await deletedEventPromise;
+  ws.close();
+  assert.deepEqual(deletedEvent, { type: 'group:deleted', groupId: g1.id });
+
+  // Group 1 & related rows are removed; second delete returns 404
+  assert.equal(engine.db.groups.get(g1.id), undefined);
+  assert.equal(engine.db.messages.forGroup(g1.id).length, 0);
+  assert.equal(engine.db.warnings.forGroup(g1.id).length, 0);
+  const secondRes = await fetch(`http://${base}/api/groups/${g1.id}`, { method: 'DELETE' });
+  assert.equal(secondRes.status, 404);
+
+  // Group 2 & its messages remain completely intact
+  assert.equal(engine.db.groups.get(g2.id)?.name, 'Project Two');
+  assert.equal(engine.db.messages.forGroup(g2.id).length, 1);
+
+  // Local project directory and file on disk MUST remain 100% untouched
+  assert.equal(existsSync(dir1), true);
+  assert.equal(existsSync(keepFile), true);
+  assert.equal(readFileSync(keepFile, 'utf8'), 'do-not-delete');
+});

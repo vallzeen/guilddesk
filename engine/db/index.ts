@@ -258,8 +258,20 @@ export function openDatabase(filename: string) {
     });
   }
 
+  function deleteGroup(groupId: string): boolean {
+    return transaction(() => {
+      if (!groups.get(groupId)) return false;
+      db.prepare("DELETE FROM messages WHERE json_extract(payload, '$.groupId') = ?").run(groupId);
+      db.prepare("DELETE FROM warnings WHERE json_extract(payload, '$.groupId') = ?").run(groupId);
+      db.prepare("DELETE FROM usage WHERE json_extract(payload, '$.groupId') = ?").run(groupId);
+      db.prepare('DELETE FROM context_snapshots WHERE group_id = ?').run(groupId);
+      groups.delete(groupId);
+      return true;
+    });
+  }
+
   return {
-    groups, messages, models, agents, warnings, usage, transaction, clearGroupMessages,
+    groups, messages, models, agents, warnings, usage, transaction, clearGroupMessages, deleteGroup,
     close: () => db.close(),
     notifications: {
       get(): NotificationSettings {

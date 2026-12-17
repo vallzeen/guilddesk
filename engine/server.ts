@@ -64,6 +64,7 @@ const clientEvent = z.discriminatedUnion('type', [
     .refine(event => event.content.trim() || event.attachments.length, 'Message or attachment required.'),
   z.object({ type: z.literal('chat:stop'), groupId: id }),
   z.object({ type: z.literal('chat:clear'), groupId: id }),
+  z.object({ type: z.literal('group:delete'), groupId: id }),
   z.object({ type: z.literal('plan:decide'), groupId: id, planId: id, decision: z.enum(['approve', 'revise']), note: z.string().optional() }),
   z.object({ type: z.literal('terminal:decide'), groupId: id, execId: id, decision: z.enum(['approve', 'reject']) }),
   z.object({ type: z.literal('group:set_mode'), groupId: id, mode }),
@@ -113,7 +114,7 @@ async function rest(
   request: IncomingMessage,
   url: URL,
   db: EngineDatabase,
-  hooks?: { clearGroup?: (groupId: string) => void },
+  hooks?: { clearGroup?: (groupId: string) => void; deleteGroup?: (groupId: string) => boolean },
 ) {
   const method = request.method;
   if (method === 'GET' && url.pathname === '/health') return { ok: true };
@@ -163,6 +164,11 @@ async function rest(
     const [repository] = collectionMap[collection];
     if (method === 'GET') return itemId ? requireItem(repository.get(itemId)) : repository.list();
     if (method === 'DELETE' && itemId) {
+      if (collection === 'groups') {
+        const deleted = hooks?.deleteGroup ? hooks.deleteGroup(itemId) : db.deleteGroup(itemId);
+        if (!deleted) throw new HttpError(404, 'Resource not found.');
+        return { ok: true, groupId: itemId, filesDeleted: false };
+      }
       if (!repository.delete(itemId)) throw new HttpError(404, 'Resource not found.');
       return { deleted: true, id: itemId };
     }
@@ -247,9 +253,20 @@ export async function startServer(options: ServerOptions = {}) {
   const clearGroup = (groupId: string) => {
     turnManager.stop(groupId);
     terminal.stop(groupId);
+    guildEngine.clearGroupCache(groupId);
     db.clearGroupMessages(groupId);
     contextManager.resetGroup(groupId);
     emit({ type: 'chat:cleared', groupId });
+  };
+  const deleteGroup = (groupId: string): boolean => {
+    if (!db.groups.get(groupId)) return false;
+    turnManager.stop(groupId);
+    terminal.stop(groupId);
+    guildEngine.clearGroupCache(groupId);
+    contextManager.removeGroup(groupId);
+    const deleted = db.deleteGroup(groupId);
+    if (deleted) emit({ type: 'group:deleted', groupId });
+    return deleted;
   };
   const warnGroup = (groupId: string, agentId: string, error: unknown) => {
     const item = db.warnings.save({
@@ -290,7 +307,7 @@ export async function startServer(options: ServerOptions = {}) {
     }
     try {
       const url = new URL(request.url ?? '/', 'http://localhost');
-      json(response, request.method === 'POST' ? 201 : 200, await rest(request, url, db, { clearGroup }));
+      json(response, request.method === 'POST' ? 201 : 200, await rest(request, url, db, { clearGroup, deleteGroup }));
     } catch (error) {
       if (error instanceof HttpError) json(response, error.status, { error: error.message });
       else if (error instanceof SyntaxError || error instanceof URIError || error instanceof z.ZodError) {
@@ -324,6 +341,10 @@ export async function startServer(options: ServerOptions = {}) {
             if (!db.groups.get(event.groupId)) throw new Error('Group not found.');
             clearGroup(event.groupId);
           })
+        : event.type === 'group:delete'
+          ? Promise.resolve().then(() => {
+              deleteGroup(event.groupId);
+            })
         : event.type === 'model:test'
         ? testModelConnection(event.config).then(result => {
             const saved = db.models.get(event.config.id);

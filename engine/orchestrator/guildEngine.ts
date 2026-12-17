@@ -33,6 +33,7 @@ interface AgentOutcome {
   content: string;
   delegation?: Delegation;
   audited: boolean;
+  auditToolRejected?: boolean;
   proposedPlan?: boolean;
   handoffTarget?: string;
 }
@@ -42,21 +43,175 @@ interface CachedFileRead { mtimeMs: number; size: number; readAt: number; conten
 export const MAX_HANDOFF_HOPS = 8;
 export const MAX_REPAIR_CYCLES = 2;
 const READ_CACHE_TTL_MS = 10 * 60_000;
-const HANDOFF_LINE_REGEX = /^(?:>?\s*)?NEXT:\s*(USER|@?[\p{L}\p{N}_-]+)\s*$/iu;
+const STANDALONE_HANDOFF_REGEX =
+  /^(?:[>*•\-]\s*)*(?:\*\*|__|`)?NEXT:\s*(USER|@?[\p{L}\p{N}_-]+)(?:\*\*|__|`)?\.?\s*$/iu;
+const INLINE_HANDOFF_REGEX =
+  /^(.*?)(?:\s*(?:->|→|\||—|–|;)\s*|\s+)(?:\*\*|__|`)?NEXT:\s*(USER|@?[\p{L}\p{N}_-]+)(?:\*\*|__|`)?\.?\s*$/iu;
 
 export function parseDirectHandoff(content: string): { target: string; cleanedContent: string } | undefined {
   const lines = content.split(/\r?\n/);
-  let lastIdx = lines.length - 1;
-  while (lastIdx >= 0 && !lines[lastIdx]!.trim()) lastIdx -= 1;
-  if (lastIdx < 0) return undefined;
-  const match = HANDOFF_LINE_REGEX.exec(lines[lastIdx]!.trim());
-  if (!match) return undefined;
-  const rawTarget = match[1]!.trim();
-  const cleanedContent = lines.slice(0, lastIdx).join('\n').trimEnd();
-  if (rawTarget.toUpperCase() === 'USER') {
-    return { target: 'USER', cleanedContent };
+  // Track fenced code blocks so NEXT: inside ``` ... ``` is never matched.
+  const insideCodeBlock: boolean[] = new Array(lines.length).fill(false);
+  let inFence = false;
+  let fenceChar = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const ch = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+        insideCodeBlock[i] = true;
+      } else if (ch === fenceChar) {
+        insideCodeBlock[i] = true;
+        inFence = false;
+        fenceChar = '';
+      } else {
+        insideCodeBlock[i] = true;
+      }
+    } else {
+      insideCodeBlock[i] = inFence;
+    }
   }
-  return { target: rawTarget.replace(/^@/, '').toLowerCase(), cleanedContent };
+
+  // Inspect only the last 1-2 non-empty lines outside code blocks.
+  const candidateIndices: number[] = [];
+  for (let i = lines.length - 1; i >= 0 && candidateIndices.length < 2; i -= 1) {
+    if (!lines[i]!.trim()) continue;
+    if (insideCodeBlock[i]) break;
+    candidateIndices.push(i);
+  }
+
+  for (const idx of candidateIndices) {
+    const trimmed = lines[idx]!.trim();
+    const standalone = STANDALONE_HANDOFF_REGEX.exec(trimmed);
+    if (standalone) {
+      const rawTarget = standalone[1]!.trim();
+      const nextLines = [...lines];
+      nextLines.splice(idx, 1);
+      const cleanedContent = nextLines.join('\n').trimEnd();
+      return {
+        target: rawTarget.toUpperCase() === 'USER' ? 'USER' : rawTarget.replace(/^@/, '').toLowerCase(),
+        cleanedContent,
+      };
+    }
+
+    const inline = INLINE_HANDOFF_REGEX.exec(trimmed);
+    if (inline) {
+      const prefix = inline[1]!.trimEnd();
+      const rawTarget = inline[2]!.trim();
+      const nextLines = [...lines];
+      if (prefix) nextLines[idx] = prefix;
+      else nextLines.splice(idx, 1);
+      const cleanedContent = nextLines.join('\n').trimEnd();
+      return {
+        target: rawTarget.toUpperCase() === 'USER' ? 'USER' : rawTarget.replace(/^@/, '').toLowerCase(),
+        cleanedContent,
+      };
+    }
+  }
+  return undefined;
+}
+
+export interface ParsedSecurityAudit {
+  recognized: boolean;
+  status: 'safe' | 'needs_fix' | 'unknown';
+  findings: Array<{ severity: WarningNoteItem['severity']; title: string; description: string }>;
+}
+
+export function parseSecurityAuditOutput(content: string): ParsedSecurityAudit {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return { recognized: false, status: 'unknown', findings: [] };
+  }
+
+  // 1. Try structured JSON (direct or inside fenced json block)
+  const jsonMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const jsonCandidate = jsonMatch ? jsonMatch[1]!.trim() : (trimmed.startsWith('{') ? trimmed : '');
+  if (jsonCandidate) {
+    try {
+      const parsed: unknown = JSON.parse(jsonCandidate);
+      if (isRecord(parsed) && Array.isArray(parsed.findings)) {
+        const findings: ParsedSecurityAudit['findings'] = [];
+        for (const entry of parsed.findings) {
+          if (!isRecord(entry)) continue;
+          const sevRaw = typeof entry.severity === 'string' ? entry.severity.toLowerCase() : 'info';
+          const severity: WarningNoteItem['severity'] =
+            sevRaw === 'critical' || sevRaw === 'kritis'
+              ? 'critical'
+              : sevRaw === 'warning' || sevRaw === 'high' || sevRaw === 'tinggi' || sevRaw === 'medium' || sevRaw === 'sedang'
+                ? 'warning'
+                : 'info';
+          const title = typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : 'Catatan Keamanan';
+          const description = typeof entry.description === 'string' && entry.description.trim() ? entry.description.trim() : title;
+          findings.push({ severity, title, description });
+        }
+        const statusStr = typeof parsed.status === 'string' ? parsed.status.toLowerCase() : '';
+        const hasBlocking = findings.some((f) => f.severity === 'critical' || f.severity === 'warning');
+        const status = statusStr.includes('perbaikan') || statusStr.includes('fail') || hasBlocking ? 'needs_fix' : 'safe';
+        return { recognized: true, status, findings };
+      }
+    } catch {
+      // Not valid JSON; continue to Markdown/text parser
+    }
+  }
+
+  // 2. Indonesian / English Markdown Audit Parser
+  const cleanText = trimmed.replace(/\*\*|__/g, '');
+  let recognized = false;
+  let status: ParsedSecurityAudit['status'] = 'unknown';
+
+  const statusLineMatch = /STATUS\s+AUDIT\s*:\s*\[?\s*([^\]\n→\->|]+?)\s*\]?(?=\s*(?:->|→|\||$|\n))/i.exec(cleanText);
+  if (statusLineMatch) {
+    recognized = true;
+    const rawStatus = statusLineMatch[1]!.trim().toLowerCase();
+    if (/perlu\s+perbaikan|tidak\s+aman|gagal|fail|blocked/i.test(rawStatus)) {
+      status = 'needs_fix';
+    } else if (/aman|lulus|pass|ok|bersih/i.test(rawStatus)) {
+      status = 'safe';
+    }
+  }
+
+  const safePhraseRegex =
+    /(?:tidak\s+ditemukan\s+celah\s+keamanan|tidak\s+ada\s+temuan\s+(?:kritis|tinggi|sedang)|tidak\s+menghalangi\s+status\s+aman|aman\s+untuk\s+lanjut|siap\s+lanjut\s+ke\s+tahap\s+review|no\s+(?:critical|high|security)\s+(?:issues|findings|vulnerabilities))/i;
+  if (safePhraseRegex.test(cleanText)) {
+    recognized = true;
+    if (status === 'unknown') status = 'safe';
+  }
+
+  if (/TEMUAN\s*(?:&|DAN)?\s*SARAN\s+PERBAIKAN/i.test(cleanText)) {
+    recognized = true;
+  }
+
+  // Extract bullet findings with severity tags (Kritis / Tinggi / Sedang / Rendah / Info)
+  const findings: ParsedSecurityAudit['findings'] = [];
+  for (const rawLine of cleanText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!/^(?:[-*•]|\d+[.)])\s+/.test(line)) continue;
+    const sevMatch = /\b(kritis|critical|tinggi|high|sedang|medium|rendah|low|info|informasional)\b/i.exec(line);
+    if (!sevMatch) continue;
+    if (/tidak\s+ada\s+temuan/i.test(line)) continue;
+    const sevWord = sevMatch[1]!.toLowerCase();
+    const severity: WarningNoteItem['severity'] =
+      sevWord === 'kritis' || sevWord === 'critical'
+        ? 'critical'
+        : sevWord === 'tinggi' || sevWord === 'high' || sevWord === 'sedang' || sevWord === 'medium'
+          ? 'warning'
+          : 'info';
+    const stripped = line.replace(/^(?:[-*•]|\d+[.)])\s+/, '').trim();
+    const colonIdx = stripped.indexOf(':');
+    const title = colonIdx > 0 && colonIdx < 80 ? stripped.slice(0, colonIdx).trim() : `Temuan ${sevMatch[1]}`;
+    const description = colonIdx > 0 && colonIdx < 80 ? stripped.slice(colonIdx + 1).trim() || stripped : stripped;
+    findings.push({ severity, title, description });
+    recognized = true;
+  }
+
+  if (status === 'unknown' && recognized) {
+    status = findings.some((f) => f.severity === 'critical' || f.severity === 'warning') ? 'needs_fix' : 'safe';
+  }
+
+  return { recognized, status, findings };
 }
 
 /** Text mention hanya memilih agent; isi balasan agent tidak pernah menjadi router. */
@@ -327,7 +482,7 @@ export class GuildEngine {
   async handle(event: ClientWsEvent): Promise<void> {
     // Control events tidak boleh menunggu giliran yang sedang menunggu approval/IO.
     if (event.type === 'chat:stop') { this.turns.stop(event.groupId); return; }
-    if (event.type === 'chat:clear') {
+    if (event.type === 'chat:clear' || event.type === 'group:delete') {
       this.readFileCache.delete(event.groupId);
       return;
     }
@@ -371,6 +526,10 @@ export class GuildEngine {
         throw new OrchestratorError(message);
       }
     });
+  }
+
+  clearGroupCache(groupId: string): void {
+    this.readFileCache.delete(groupId);
   }
 
   private emit(event: EngineWsEvent): void { this.emitter(structuredClone(event)); }
@@ -559,15 +718,24 @@ export class GuildEngine {
     let currentOutcome = initialOutcome;
     let hops = 0;
     let repairCycles = 0;
+    let usedFinalLeadHop = false;
 
-    while (hops < MAX_HANDOFF_HOPS) {
+    while (hops <= MAX_HANDOFF_HOPS) {
       checkAbort(flow.signal);
       if (flow.terminalRejected || currentOutcome.proposedPlan) break;
       const target = currentOutcome.handoffTarget;
       if (!target || target === 'USER') break;
 
-      let nextAgent = await this.resolveHandoffAgent(target);
+      const nextAgent = await this.resolveHandoffAgent(target);
       if (!nextAgent || nextAgent.id === currentAgent.id) break;
+
+      if (hops >= MAX_HANDOFF_HOPS) {
+        if (nextAgent.role === 'lead' && !usedFinalLeadHop) {
+          usedFinalLeadHop = true;
+        } else {
+          break;
+        }
+      }
 
       const isQaToBuilder =
         ['security', 'reviewer'].includes(currentAgent.role) &&
@@ -577,6 +745,7 @@ export class GuildEngine {
         if (repairCycles > MAX_REPAIR_CYCLES) {
           const lead = await this.resolveHandoffAgent('lead');
           if (lead && lead.id !== currentAgent.id) {
+            console.log(`[guild] handoff ${currentAgent.handle} -> ${lead.handle} (repair_cap_summary)`);
             await this.runAgent(
               flow,
               lead,
@@ -609,8 +778,12 @@ export class GuildEngine {
       }
 
       hops += 1;
+      console.log(
+        `[guild] handoff ${currentAgent.handle} -> ${nextAgent.handle} (hop=${hops}/${MAX_HANDOFF_HOPS}, phase=${nextPhase})`,
+      );
       currentAgent = nextAgent;
       currentOutcome = await this.runAgent(flow, currentAgent, nextPhase, nextInstruction);
+      if (usedFinalLeadHop) break;
     }
   }
 
@@ -817,9 +990,15 @@ export class GuildEngine {
               outcome.delegation = { ui: args.ui, validationCommands: args.validationCommands as string[] };
               result = { accepted: true };
             } else if (call.name === 'audit_findings' && agent.role === 'security' && phase === 'audit') {
-              await this.findings(flow, agent, args);
-              outcome.audited = true;
-              result = { persisted: true };
+              try {
+                await this.findings(flow, agent, args);
+                outcome.audited = true;
+                outcome.auditToolRejected = false;
+                result = { persisted: true };
+              } catch (auditErr) {
+                outcome.auditToolRejected = true;
+                throw auditErr;
+              }
             } else {
               if (!toolAllowed(call.name, agent.role, phase)) throw new OrchestratorError(`Tool denied for ${agent.role} during ${phase}`);
               const group = await this.group(flow.groupId);
@@ -855,6 +1034,30 @@ export class GuildEngine {
       }
       throw new OrchestratorError('Tool loop limit exceeded');
     } finally {
+      if (agent.role === 'security' && phase === 'audit' && !outcome.audited && !outcome.auditToolRejected && message.content.trim()) {
+        const parsedAudit = parseSecurityAuditOutput(message.content);
+        if (parsedAudit.recognized) {
+          for (const f of parsedAudit.findings) {
+            const item: WarningNoteItem = {
+              id: randomUUID(),
+              groupId: flow.groupId,
+              sourceAgentId: agent.id,
+              severity: f.severity,
+              title: f.title,
+              description: f.description,
+              createdAt: new Date().toISOString(),
+            };
+            await this.repository.saveWarning(item);
+            this.emit({ type: 'telemetry:warning', item });
+          }
+          outcome.audited = true;
+        } else {
+          console.warn(
+            `[guild] security audit returned free-form text without explicit markers (group=${flow.groupId}); continuing non-blocking`,
+          );
+          outcome.audited = true;
+        }
+      }
       if (message.content.trim()) {
         const parsedHandoff = parseDirectHandoff(message.content);
         if (parsedHandoff) {
@@ -1090,8 +1293,10 @@ export class GuildEngine {
         }
       }
       if (flow.terminalRejected) break;
-      const audit = await this.runAgent(flow, security, 'audit', 'Audit perubahan setelah implementasi/repair. Baca file bila perlu. Wajib audit_findings terstruktur; tidak boleh menulis atau menjalankan terminal.');
-      if (!audit.audited) throw new OrchestratorError('Security audit did not produce structured findings');
+      const audit = await this.runAgent(flow, security, 'audit', 'Audit perubahan setelah implementasi/repair. Baca file bila perlu. Laporkan hasil audit keamanan (via audit_findings atau format Markdown STATUS AUDIT); tidak boleh menulis atau menjalankan terminal.');
+      if (!audit.audited && audit.auditToolRejected) {
+        throw new OrchestratorError('Security audit did not produce structured findings');
+      }
       if (!await this.approved(flow)) {
         await this.runAgent(flow, reviewer, 'planning', 'Tinjau pekerjaan read-only. Proposal baru menunggu approval; jangan menjalankan terminal atau mengklaim build/test lulus.');
         break;

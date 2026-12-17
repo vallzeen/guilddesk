@@ -180,6 +180,7 @@ export type ClientWsEvent =
   | { type: 'chat:send'; groupId: string; clientMessageId?: string; content: string; mentions: string[]; attachments: AttachmentItem[] }
   | { type: 'chat:stop'; groupId: string }
   | { type: 'chat:clear'; groupId: string }
+  | { type: 'group:delete'; groupId: string }
   | { type: 'plan:decide'; groupId: string; planId: string; decision: 'approve' | 'revise'; note?: string }
   | { type: 'terminal:decide'; groupId: string; execId: string; decision: 'approve' | 'reject' }
   | { type: 'group:set_mode'; groupId: string; mode: ExecutionMode }
@@ -190,6 +191,7 @@ export type EngineWsEvent =
   | { type: 'message:upsert'; message: ChatMessage }
   | { type: 'message:delete'; groupId: string; messageId: string }
   | { type: 'chat:cleared'; groupId: string }
+  | { type: 'group:deleted'; groupId: string }
   | { type: 'message:chunk'; groupId: string; messageId: string; delta: string }
   | { type: 'terminal:output'; groupId: string; execId: string; stream: 'stdout' | 'stderr'; chunk: string }
   | { type: 'telemetry:context'; groupId: string; items: AgentContextTelemetry[] }

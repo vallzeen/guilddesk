@@ -1,5 +1,5 @@
 import React from "react";
-import { PanelLeftOpen, Square, Trash2 } from "lucide-react";
+import { Eraser, PanelLeftOpen, Square, Trash2 } from "lucide-react";
 import type {
   AgentProfileConfig,
   ChatGroup,
@@ -16,6 +16,7 @@ export interface ChatHeaderProps {
   onChangeMode: (mode: ExecutionMode) => void;
   onStop: () => void;
   onClearChat: () => void;
+  onRequestDeleteGroup: (group: ChatGroup) => void;
 }
 
 export const ChatHeader: React.FC<ChatHeaderProps> = ({
@@ -26,6 +27,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onChangeMode,
   onStop,
   onClearChat,
+  onRequestDeleteGroup,
 }) => {
   const isAutoRun = group.executionMode === "auto";
 
@@ -154,12 +156,24 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             </div>
           </Tooltip>
 
-          <Tooltip content="Bersihkan Chat" side="bottom">
+          <Tooltip content="Bersihkan Chat (hapus isi pesan saja)" side="bottom">
             <Button
               variant="ghost"
               size="icon"
               onClick={onClearChat}
               aria-label="Bersihkan Chat"
+              className="h-8 w-8 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <Eraser className="h-4 w-4" />
+            </Button>
+          </Tooltip>
+
+          <Tooltip content="Hapus proyek dari chat" side="bottom">
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => onRequestDeleteGroup(group)}
+              aria-label="Hapus proyek dari chat"
               className="h-8 w-8 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
             >
               <Trash2 className="h-4 w-4" />

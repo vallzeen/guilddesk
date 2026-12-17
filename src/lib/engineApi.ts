@@ -44,6 +44,18 @@ export function upsertGroup(group: ChatGroup): Promise<ChatGroup | null> {
   });
 }
 
+export async function deleteGroupFromChat(groupId: string): Promise<boolean> {
+  try {
+    const response = await fetch(
+      `${ENGINE_HTTP_URL}/api/groups/${encodeURIComponent(groupId)}`,
+      { method: "DELETE" },
+    );
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 export function fetchGroupMessages(
   groupId: string,
 ): Promise<ChatMessage[] | null> {

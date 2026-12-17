@@ -30,6 +30,7 @@ import { readStored } from "./features/management/storage";
 import { UsagePage } from "./features/management/UsagePage";
 import {
   clearGroupMessages,
+  deleteGroupFromChat,
   ENGINE_WS_URL,
   fetchAgents,
   fetchGroupMessages,
@@ -111,6 +112,32 @@ export function App() {
     }
   }, [theme]);
 
+  const removeGroupFromState = useCallback((groupId: string) => {
+    setGroups((prev) => {
+      const remaining = prev.filter((g) => g.id !== groupId);
+      setActiveGroupId((current) =>
+        current === groupId ? (remaining[0]?.id ?? "") : current,
+      );
+      return remaining;
+    });
+    setMessagesByGroup((prev) => {
+      const { [groupId]: _removed, ...rest } = prev;
+      return rest;
+    });
+    setContextByGroup((prev) => {
+      const { [groupId]: _removed, ...rest } = prev;
+      return rest;
+    });
+    setActivitiesByGroup((prev) => {
+      const { [groupId]: _removed, ...rest } = prev;
+      return rest;
+    });
+    setWarningsByGroup((prev) => {
+      const { [groupId]: _removed, ...rest } = prev;
+      return rest;
+    });
+  }, []);
+
   const handleEngineEvent = useCallback(
     (event: EngineWsEvent) => {
       switch (event.type) {
@@ -180,6 +207,11 @@ export function App() {
                 : g,
             ),
           );
+          break;
+        }
+
+        case "group:deleted": {
+          removeGroupFromState(event.groupId);
           break;
         }
 
@@ -287,7 +319,7 @@ export function App() {
         }
       }
     },
-    [activeGroupId],
+    [activeGroupId, removeGroupFromState],
   );
 
   const { status: wsStatus, sendEvent } = useGuildSocket({
@@ -542,6 +574,14 @@ export function App() {
     );
   };
 
+  const handleDeleteGroup = (groupId: string) => {
+    const sent = sendEvent({ type: "group:delete", groupId });
+    if (!sent) {
+      void deleteGroupFromChat(groupId);
+    }
+    removeGroupFromState(groupId);
+  };
+
   const handlePlanDecision = (
     planId: string,
     decision: "approve" | "revise",
@@ -653,6 +693,7 @@ export function App() {
           onChangeMode={handleChangeMode}
           onStop={handleStop}
           onClearChat={handleClearChat}
+          onDeleteGroup={handleDeleteGroup}
           onPlanDecision={handlePlanDecision}
           onTerminalDecision={handleTerminalDecision}
           onCompactContext={handleCompactContext}

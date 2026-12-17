@@ -10,7 +10,7 @@ import type {
   ExecutionMode,
   WarningNoteItem,
 } from "../../../shared/protocol";
-import { Button, Tooltip } from "../../components/ui";
+import { Button, Modal, Tooltip } from "../../components/ui";
 import { GroupListPanel } from "./GroupListPanel";
 import { ChatHeader } from "./ChatHeader";
 import { MessageStream } from "./MessageStream";
@@ -66,6 +66,7 @@ export interface ChatWorkspaceProps {
   onChangeMode: (mode: ExecutionMode) => void;
   onStop: () => void;
   onClearChat: () => void;
+  onDeleteGroup: (groupId: string) => void;
   onPlanDecision: (planId: string, decision: "approve" | "revise") => void;
   onTerminalDecision: (execId: string, decision: "approve" | "reject") => void;
   onCompactContext: (agentId?: string) => void;
@@ -85,11 +86,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onChangeMode,
   onStop,
   onClearChat,
+  onDeleteGroup,
   onPlanDecision,
   onTerminalDecision,
   onCompactContext,
 }) => {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [groupPendingDelete, setGroupPendingDelete] = useState<ChatGroup | null>(null);
   const [leftWidth, setLeftWidth] = useState(() =>
     readNumber(LEFT_WIDTH_KEY, DEFAULT_LEFT, MIN_LEFT, MAX_LEFT),
   );
@@ -216,6 +219,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         onToggleCollapse={() => setSidebarCollapsed(true)}
         onSelectGroup={onSelectGroup}
         onCreateGroupFromFolder={onCreateGroupFromFolder}
+        onRequestDeleteGroup={setGroupPendingDelete}
       />
 
       {/* Vertical Splitter: Left GroupList <-> Center Chat */}
@@ -246,6 +250,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               onChangeMode={onChangeMode}
               onStop={onStop}
               onClearChat={onClearChat}
+              onRequestDeleteGroup={setGroupPendingDelete}
             />
 
             <MessageStream
@@ -319,6 +324,52 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         onStartVerticalSplitResize={startTelemetryVerticalResize}
         onCompact={onCompactContext}
       />
+
+      {/* Confirmation Modal: Hapus Proyek dari Chat (NEVER deletes disk files) */}
+      <Modal
+        open={groupPendingDelete !== null}
+        onClose={() => setGroupPendingDelete(null)}
+        title={
+          groupPendingDelete
+            ? `Hapus proyek "${groupPendingDelete.name}" dari chat?`
+            : "Hapus proyek dari chat?"
+        }
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setGroupPendingDelete(null)}
+            >
+              Batal
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => {
+                if (groupPendingDelete) {
+                  onDeleteGroup(groupPendingDelete.id);
+                  setGroupPendingDelete(null);
+                }
+              }}
+            >
+              Hapus dari Chat
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-[13.5px] leading-relaxed text-[var(--text-muted)]">
+          <p className="text-[var(--text-primary)]">
+            Grup ini dan seluruh riwayat obrolannya akan dihapus dari GuildDesk.
+            File dan folder proyek di komputermu <strong>TIDAK</strong> akan dihapus.
+          </p>
+          {groupPendingDelete?.directoryPath && (
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[12px] font-mono text-[var(--text-muted)] break-all">
+              Tetap utuh di disk: {groupPendingDelete.directoryPath}
+            </div>
+          )}
+        </div>
+      </Modal>
     </div>
   );
 };
