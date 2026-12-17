@@ -125,14 +125,17 @@ export function createFsSandbox(group: Pick<ChatGroup, 'directoryPath'>) {
     };
   }
 
+  function list_dir(directory = '.') {
+    const { target } = resolveSandboxPath(group, directory);
+    return readdirSync(target, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() || entry.isFile())
+      .map(entry => ({ name: entry.name, type: entry.isDirectory() ? 'directory' as const : 'file' as const }))
+      .sort((left, right) => left.name.localeCompare(right.name));
+  }
+
   return {
-    list_dir(directory = '.') {
-      const { target } = resolveSandboxPath(group, directory);
-      return readdirSync(target, { withFileTypes: true })
-        .filter(entry => entry.isDirectory() || entry.isFile())
-        .map(entry => ({ name: entry.name, type: entry.isDirectory() ? 'directory' as const : 'file' as const }))
-        .sort((left, right) => left.name.localeCompare(right.name));
-    },
+    list_dir,
+    list_files: list_dir,
     read_file,
     write_file,
     patch_file(filePath: string, source: string): FileDiffSummary {

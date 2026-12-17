@@ -53,6 +53,13 @@ export function scopedPath(directory: string, target: string): string {
 
 export function parseTool(name: string, args: Record<string, unknown>, cwd: string): ToolRequest {
   if (name === 'run_terminal') return { name, command: text(args, 'command') };
+  if (name === 'list_files') {
+    const raw = typeof args.path === 'string' ? args.path.trim() : '';
+    if (!raw || raw === '.' || raw === './' || raw === '/' || raw === '\\') {
+      return { name, path: groupDirectory(cwd) };
+    }
+    return { name, path: scopedPath(cwd, raw) };
+  }
   const filePath = scopedPath(cwd, text(args, 'path'));
   if (name === 'read_file') return { name, path: filePath };
   if (name === 'write_file') return { name, path: filePath, content: text(args, 'content', true) };
@@ -62,8 +69,13 @@ export function parseTool(name: string, args: Record<string, unknown>, cwd: stri
 
 export function toolAllowed(name: string, role: string, phase: Phase): boolean {
   if (phase === 'summary') return false;
-  if (name === 'read_file') return true;
-  if (name === 'run_terminal') return (phase === 'execution' && ['frontend', 'coder'].includes(role)) || (phase === 'review' && role === 'reviewer');
+  if (name === 'read_file' || name === 'list_files') return true;
+  if (name === 'run_terminal') {
+    return (
+      (phase === 'execution' && ['frontend', 'coder', 'reviewer'].includes(role)) ||
+      (phase === 'review' && role === 'reviewer')
+    );
+  }
   return ['write_file', 'patch_file'].includes(name) && phase === 'execution' && ['frontend', 'coder'].includes(role);
 }
 
@@ -73,6 +85,7 @@ function fn(name: string, description: string, properties: Record<string, unknow
 }
 
 export const TOOL_FUNCTIONS: FunctionMetadata[] = [
+  fn('list_files', 'List files and directories inside the group directory. Omit path or pass "." for root.', { path: string }, []),
   fn('read_file', 'Read a file inside the group directory.', { path: string }),
   fn('write_file', 'Write a file inside the approved plan.', { path: string, content: string }),
   fn('patch_file', 'Replace exact text inside a file.', { path: string, search: string, replace: string }),

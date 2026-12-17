@@ -49,6 +49,7 @@ export class TestTools implements ToolPort {
       context.onOutput('stderr', this.terminalExitCode ? 'test failed\n' : '');
       return { kind: 'terminal', stdout: 'test output\n', stderr: this.terminalExitCode ? 'test failed\n' : '', exitCode: this.terminalExitCode };
     }
+    if (request.name === 'list_files') return { kind: 'file', content: JSON.stringify([...this.files.keys()].map((name) => ({ name, type: 'file' }))) };
     if (request.name === 'read_file') return { kind: 'file', content: this.files.get(request.path) ?? 'fixture README' };
     const previous = this.files.get(request.path);
     const content = request.name === 'write_file' ? request.content : (previous ?? '').replace(request.search, request.replace);

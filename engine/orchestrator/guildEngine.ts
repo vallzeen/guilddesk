@@ -7,7 +7,7 @@ import type {
 } from '../../shared/protocol.ts';
 import type { ModelMessage, ModelPort, RepositoryPort, ToolPort, ToolRequest, ToolResult } from './ports.ts';
 import { isRecord } from './ports.ts';
-import { OpenAiStreamer, ProviderStreamError } from './openAiStream.ts';
+import { OpenAiStreamer, ProviderStreamError, resolveApiProtocol } from './openAiStream.ts';
 import { abortError, checkAbort, TurnManager } from './turnManager.ts';
 import { argumentsObject, CANONICAL_ROLES, functionsFor, groupDirectory, OrchestratorError, parseTool, scopedPath, text, toolAllowed } from './toolPolicy.ts';
 import type { Phase } from './toolPolicy.ts';
@@ -90,7 +90,15 @@ const THINK_BLOCK_REGEX = /<think>[\s\S]*?<\/think>\s*/gi;
 const META_REASONING_PREFIX_REGEX =
   /^(?:thinking process:|let(?:'s| me) (?:think|respond|reply|see|check)|the user (?:is|just|said|greeted)|i (?:should|need to|will) (?:respond|reply|greet)|okay,\s*(?:the user|let's)|alright,\s*(?:the user|let's))[^\n]*(?:\n[^\n]+)*\n\n+/i;
 const TASK_ACTION_KEYWORDS =
-  /\b(buat|bikin|ubah|edit|hapus|perbaiki|fix|cek|periksa|audit|review|analisis|cari|riset|research|baca|tulis|jalankan|run|build|deploy|install|refactor|implement|kode|code|file|bug|error|fitur|plan|rencana|ui|api|cli|db|sql|tambah|update|jelaskan|explain|design|desain|perluas|lanjut|lanjutkan|kerjakan|terminal|bantu|tolong|migrasi|integrasi|deploy|setup|config|konfigurasi)\b/i;
+  /\b(buat|bikin|ubah|edit|hapus|perbaiki|fix|cek|periksa|audit|review|analisis|cari|riset|research|baca|tulis|jalankan|run|build|deploy|install|refactor|implement|kode|code|file|bug|error|fitur|plan|rencana|ui|api|cli|db|sql|tambah|update|jelaskan|explain|design|desain|perluas|lanjut|lanjutkan|kerjakan|terminal|bantu|tolong|migrasi|integrasi|setup|config|konfigurasi|setuju|acc|izinkan|eksekusi|gas|gaskeun|approve|approved)\b/i;
+const EXPLICIT_APPROVAL_REGEX =
+  /\b(setuju|acc|lanjut\s+buat|saya\s+izinkan|izinkan|eksekusi|gas|gaskeun|buat\s+langsung|langsung\s+buat|mulai\s+coding|mulai\s+kerjakan|kerjakan\s+sekarang|oke\s+(?:lanjut|buat|gas|kerjakan|eksekusi)|ok\s+(?:lanjut|buat|gas|kerjakan|eksekusi)|approve|approved)\b/i;
+
+export function isExplicitUserApproval(content: string): boolean {
+  const withoutMentions = content.replace(/@[\p{L}\p{N}_-]+/gu, ' ').trim();
+  if (!withoutMentions) return false;
+  return EXPLICIT_APPROVAL_REGEX.test(withoutMentions);
+}
 const DIRECT_GREETING_REGEX =
   /^(?:halo+|hai+|hi+|hello+|hey+|helo+|p|ping|tes+|test+|pagi|selamat pagi|siang|selamat siang|sore|selamat sore|malam|selamat malam|apa kabar|kabarmu|gimana kabar|yo|oy|oi|assalamualaikum|salam|permisi|bro|guys|tim|semua)(?:\s+(?:semua|tim|guys|bro|kak|bang|min|teman-teman|disini|di sini|ya|dong))?$/i;
 const NOISE_MESSAGE_REGEX =
@@ -237,7 +245,33 @@ function summarizeToolLog(toolName: string, rawArgs: string, result: unknown): s
       summary.status = 'rejected';
     } else {
       summary.status = 'ok';
-      if (typeof result.content === 'string') {
+      if (toolName === 'write_file' || toolName === 'patch_file') {
+        let totalLines = 0;
+        let additions = 0;
+        let deletions = 0;
+        if (Array.isArray(result.fileDiffs) && result.fileDiffs.length > 0) {
+          summary.fileDiffs = result.fileDiffs;
+          for (const d of result.fileDiffs) {
+            if (isRecord(d)) {
+              if (typeof d.additions === 'number') additions += d.additions;
+              if (typeof d.deletions === 'number') deletions += d.deletions;
+            }
+          }
+          totalLines = additions + deletions;
+        } else {
+          try {
+            const parsedArgs = JSON.parse(rawArgs) as Record<string, unknown>;
+            if (typeof parsedArgs.content === 'string') {
+              totalLines = parsedArgs.content.split(/\r?\n/).length;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (totalLines > 0) summary.lines = totalLines;
+        if (additions > 0) summary.additions = additions;
+        if (deletions > 0) summary.deletions = deletions;
+      } else if (typeof result.content === 'string') {
         const maxPreview = 600;
         summary.preview = result.content.length > maxPreview
           ? `${result.content.slice(0, maxPreview)}\n… (${result.content.length} karakter)`
@@ -253,7 +287,7 @@ function summarizeToolLog(toolName: string, rawArgs: string, result: unknown): s
       } else if (typeof result.research === 'string') {
         summary.preview = result.research.slice(0, 600);
       }
-      if (Array.isArray(result.fileDiffs) && result.fileDiffs.length > 0) {
+      if (toolName !== 'write_file' && toolName !== 'patch_file' && Array.isArray(result.fileDiffs) && result.fileDiffs.length > 0) {
         summary.fileDiffs = result.fileDiffs;
       }
     }
@@ -378,8 +412,12 @@ export class GuildEngine {
 
   private async approved(flow: Flow): Promise<boolean> {
     const group = await this.group(flow.groupId);
+    if (!group.planApproved) return false;
     const message = await this.currentProposal(flow.groupId);
-    return group.planApproved && message?.groupId === group.id && message.planProposal?.status === 'approved';
+    if (message?.planProposal) {
+      return message.groupId === group.id && message.planProposal.status === 'approved';
+    }
+    return true;
   }
 
   private async assertApproved(flow: Flow): Promise<ChatGroup> {
@@ -416,6 +454,18 @@ export class GuildEngine {
     const selected = routeMentions(event.content, event.mentions, agents);
     if (!selected.length && (event.mentions.length || /@[\p{L}\p{N}_-]+/u.test(event.content))) throw new OrchestratorError('Mention does not match an enabled agent');
     const greeting = event.attachments.length === 0 && isConversationalGreeting(event.content);
+
+    if (!greeting && isExplicitUserApproval(event.content)) {
+      const pendingProposal = await this.currentProposal(group.id);
+      if (pendingProposal?.planProposal?.status === 'pending') {
+        pendingProposal.planProposal.status = 'approved';
+        await this.upsert(pendingProposal);
+      }
+      if (!group.planApproved) {
+        group.planApproved = true;
+        await this.repository.saveGroup(group);
+      }
+    }
 
     if (!selected.length) {
       if (greeting) {
@@ -484,10 +534,12 @@ export class GuildEngine {
         if (execution) workers.push(agent);
         if (flow.terminalRejected) break;
       }
-      if (workers.length) {
+      if (selected.length === 1 && lastAgent && lastOutcome?.handoffTarget) {
+        if (lastOutcome.handoffTarget !== 'USER' && !lastOutcome.proposedPlan) {
+          await this.runHandoffChain(flow, lastAgent, lastOutcome);
+        }
+      } else if (workers.length) {
         await this.execute(flow, workers);
-      } else if (selected.length === 1 && lastAgent && lastOutcome?.handoffTarget && lastOutcome.handoffTarget !== 'USER' && !lastOutcome.proposedPlan) {
-        await this.runHandoffChain(flow, lastAgent, lastOutcome);
       }
     }
   }
@@ -632,6 +684,11 @@ export class GuildEngine {
     const workspaceSummary = !isGreeting && groupInfo ? readWorkspaceSummary(groupInfo.directoryPath) : undefined;
     const customPrompt = agent.systemPrompt.trim();
     const roleIdentity = `Anda adalah ${agent.displayName} (${agent.handle}) dalam tim kolaborasi GuildDesk.`;
+    const availableFunctions = isGreeting ? [] : functionsFor(agent.role, phase);
+    const hasWriteTools = availableFunctions.some((fn) => fn.name === 'write_file' || fn.name === 'patch_file');
+    const writeCodePolicy = hasWriteTools
+      ? 'Aturan Kode: Tool tulis (write_file/patch_file) AKTIF. Selalu tulis atau ubah kode langsung lewat tool tersebut dan DILARANG menempelkan isi file/kode penuh berbaris-baris di dalam chat. Di chat cukup tulis nama/path file yang dibuat/diubah beserta ringkasan 1-2 kalimat per file.'
+      : undefined;
     const handoffGuide =
       'Serah Terima (Handoff): Di baris paling akhir respons Anda, tulis tepat satu penanda: `NEXT: @nama_agent` untuk menyerahkan langsung ke spesialis berikutnya (mis. `@research` -> `NEXT: @product`, `@product` -> `NEXT: @coder`/`@frontend`, `@coder` -> `NEXT: @security`, `@security` -> `NEXT: @reviewer`), `NEXT: @lead` hanya bila seluruh kerja & QA selesai untuk kesimpulan akhir, atau `NEXT: USER` bila butuh jawaban/persetujuan pengguna.';
     const systemContent = isGreeting
@@ -646,6 +703,7 @@ export class GuildEngine {
           `PHASE=${phase}`,
           workspaceSummary,
           instruction,
+          writeCodePolicy,
           handoffGuide,
           'Gunakan function calls yang tersedia sesuai kebutuhan. Jangan mengeksekusi blok kode secara langsung. Perencanaan, audit, dan ringkasan bersifat read-only.',
         ].filter(Boolean).join('\n\n');
@@ -654,7 +712,9 @@ export class GuildEngine {
       { role: 'system', content: systemContent },
       ...buildHistoryMessages(history, agent, agentsById),
     ];
-    const availableFunctions = isGreeting ? [] : functionsFor(agent.role, phase);
+    console.log(
+      `[guild] turn=${agent.handle} phase=${phase} safeMode=${groupInfo?.executionMode === 'safe'} protocol=${resolveApiProtocol(model)} tools=${availableFunctions.map((fn) => fn.name).join(',') || 'none'}`,
+    );
     const outcome: AgentOutcome = { content: '', audited: false };
     const message = this.message(flow.groupId, '', agent);
     message.isStreaming = true;
@@ -867,10 +927,14 @@ export class GuildEngine {
     if (!toolAllowed(request.name, agent.role, phase)) throw new OrchestratorError('Tool denied');
     const isMutating = request.name === 'write_file' || request.name === 'patch_file' || request.name === 'run_terminal';
     const run = async (): Promise<ToolResult | { rejected: true }> => {
-      const group = request.name === 'read_file' ? await this.group(flow.groupId) : await this.assertApproved(flow);
+      const group = request.name === 'read_file' || request.name === 'list_files'
+        ? await this.group(flow.groupId)
+        : await this.assertApproved(flow);
       if (request.name === 'run_terminal') return this.terminal(flow, agent, request.command, group);
       // Parse ulang scope di titik dispatch agar port tidak pernah menerima path di luar grup.
-      const scoped = { ...request, path: scopedPath(group.directoryPath, request.path) };
+      const scoped = request.name === 'list_files' && request.path === group.directoryPath
+        ? { ...request, path: group.directoryPath }
+        : { ...request, path: scopedPath(group.directoryPath, request.path) };
       if (scoped.name === 'read_file') {
         try {
           const stat = statSync(scoped.path);

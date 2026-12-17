@@ -545,3 +545,67 @@ test('direct peer handoff routes @lead -> @research -> @product -> USER without 
   assert.match(leadMsg?.content ?? '', /→ diserahkan ke @research$/);
   assert.doesNotMatch(productMsg?.content ?? '', /NEXT:\s*USER/i);
 });
+
+
+test('chat approval transitions planning -> execution, exposes role tools in Safe Mode, preserves execution on handoff, and logs concise write_file summary', async () => {
+  const { functionsFor } = await import('./toolPolicy.ts');
+  const { isExplicitUserApproval } = await import('./guildEngine.ts');
+
+  assert.equal(isExplicitUserApproval('setuju, gas buat langsung'), true);
+  assert.equal(isExplicitUserApproval('acc mulai coding'), true);
+  assert.equal(isExplicitUserApproval('@coder tulis sekarang'), false);
+
+  assert.deepEqual(
+    functionsFor('coder', 'execution').map((f) => f.name),
+    ['list_files', 'read_file', 'write_file', 'patch_file', 'run_terminal'],
+  );
+  assert.deepEqual(
+    functionsFor('frontend', 'execution').map((f) => f.name),
+    ['list_files', 'read_file', 'write_file', 'patch_file', 'run_terminal'],
+  );
+  assert.deepEqual(
+    functionsFor('reviewer', 'execution').map((f) => f.name),
+    ['list_files', 'read_file', 'run_terminal'],
+  );
+  assert.deepEqual(
+    functionsFor('security', 'execution').map((f) => f.name),
+    ['list_files', 'read_file'],
+  );
+
+  const f = fixtures('safe');
+  const seenTools: Record<string, string[]> = {};
+  const engine = new GuildEngine({
+    repository: f.repository,
+    tools: f.tools,
+    model: {
+      async complete(req, onDelta) {
+        seenTools[req.agent.role] = req.functions.map((fn) => fn.name);
+        if (req.agent.role === 'coder' && !req.messages.some((m) => m.role === 'tool')) {
+          return reply('', [call('write_file', { path: 'game.js', content: 'line1\nline2\nline3\n' })]);
+        }
+        if (req.agent.role === 'coder') {
+          const text = 'File game.js selesai dibuat.\nNEXT: USER';
+          onDelta(text);
+          return reply(text);
+        }
+        return reply('OK');
+      },
+    },
+    emit() {},
+  });
+
+  await engine.handle({
+    type: 'chat:send',
+    groupId: 'g',
+    content: '@coder setuju, buat langsung game.js',
+    mentions: ['@coder'],
+    attachments: [],
+  });
+
+  assert.equal((await f.repository.getGroup('g'))?.planApproved, true);
+  assert.deepEqual(seenTools.coder, ['list_files', 'read_file', 'write_file', 'patch_file', 'run_terminal']);
+  const toolLog = (await f.repository.listMessages('g')).find((m) => m.content.startsWith('Tool write_file:'));
+  assert.ok(toolLog);
+  assert.match(toolLog.content, /"lines":/);
+  assert.doesNotMatch(toolLog.content, /line1/);
+});

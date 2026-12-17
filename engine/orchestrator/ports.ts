@@ -25,6 +25,7 @@ export interface RepositoryPort {
 }
 
 export type ToolRequest =
+  | { name: 'list_files'; path: string }
   | { name: 'read_file'; path: string }
   | { name: 'write_file'; path: string; content: string }
   | { name: 'patch_file'; path: string; search: string; replace: string }
@@ -164,6 +165,14 @@ export function createWorkspaceToolPort(options: WorkspaceToolAdapterOptions): W
       }
       const sandbox = createFsSandbox({ directoryPath: context.cwd });
       switch (request.name) {
+        case 'list_files': {
+          const relPath = path.relative(context.cwd, request.path) || '.';
+          const entries = sandbox.list_files(relPath);
+          return {
+            kind: 'file',
+            content: JSON.stringify(entries),
+          };
+        }
         case 'read_file': {
           const relPath = path.relative(context.cwd, request.path) || request.path;
           const content = sandbox.read_file(relPath);

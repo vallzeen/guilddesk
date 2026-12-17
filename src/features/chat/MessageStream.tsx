@@ -37,6 +37,7 @@ export interface MessageStreamProps {
 interface ParsedToolLog {
   toolName: string;
   target?: string;
+  lines?: number;
   status: "ok" | "error" | "rejected";
   detailText: string;
 }
@@ -66,6 +67,11 @@ function parseToolLogMessage(content: string): ParsedToolLog | null {
           ? parsed.path
           : undefined;
 
+    const lines =
+      typeof parsed.lines === "number" && parsed.lines > 0
+        ? parsed.lines
+        : undefined;
+
     let detailText: string;
     if (typeof parsed.error === "string") {
       detailText = parsed.error;
@@ -77,7 +83,7 @@ function parseToolLogMessage(content: string): ParsedToolLog | null {
       detailText = JSON.stringify(parsed, null, 2);
     }
 
-    return { toolName, target, status, detailText };
+    return { toolName, target, lines, status, detailText };
   } catch {
     return {
       toolName,
@@ -126,6 +132,14 @@ const ToolLogCard: React.FC<{ parsed: ParsedToolLog }> = ({ parsed }) => {
                 <span className="shrink-0 text-[var(--text-muted)]">·</span>
                 <span className="truncate font-mono text-[var(--text-muted)]">
                   {parsed.target}
+                </span>
+              </>
+            )}
+            {parsed.lines !== undefined && (
+              <>
+                <span className="shrink-0 text-[var(--text-muted)]">·</span>
+                <span className="shrink-0 font-mono tabular-nums text-[var(--text-muted)]">
+                  {parsed.lines} baris
                 </span>
               </>
             )}
