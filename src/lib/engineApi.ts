@@ -9,6 +9,7 @@ import type {
   UsageLogRecord,
   WarningNoteItem,
 } from "../../shared/protocol";
+import { fetchEngineWithRetry } from "./engineConnection";
 
 export const ENGINE_HTTP_URL = "http://127.0.0.1:47821";
 export const ENGINE_WS_URL = "ws://127.0.0.1:47821/ws";
@@ -18,7 +19,7 @@ async function requestJson<T>(
   init?: RequestInit,
 ): Promise<T | null> {
   try {
-    const response = await fetch(`${ENGINE_HTTP_URL}${path}`, {
+    const response = await fetchEngineWithRetry(`${ENGINE_HTTP_URL}${path}`, {
       ...init,
       headers: {
         ...(init?.body ? { "content-type": "application/json" } : {}),
@@ -46,7 +47,7 @@ export function upsertGroup(group: ChatGroup): Promise<ChatGroup | null> {
 
 export async function deleteGroupFromChat(groupId: string): Promise<boolean> {
   try {
-    const response = await fetch(
+    const response = await fetchEngineWithRetry(
       `${ENGINE_HTTP_URL}/api/groups/${encodeURIComponent(groupId)}`,
       { method: "DELETE" },
     );
@@ -66,7 +67,7 @@ export function fetchGroupMessages(
 
 export async function clearGroupMessages(groupId: string): Promise<boolean> {
   try {
-    const response = await fetch(
+    const response = await fetchEngineWithRetry(
       `${ENGINE_HTTP_URL}/api/groups/${encodeURIComponent(groupId)}/messages`,
       { method: "DELETE" },
     );
@@ -102,7 +103,7 @@ export function upsertModel(
 
 export async function deleteModel(id: string): Promise<boolean> {
   try {
-    const response = await fetch(
+    const response = await fetchEngineWithRetry(
       `${ENGINE_HTTP_URL}/api/models/${encodeURIComponent(id)}`,
       { method: "DELETE" },
     );
@@ -118,7 +119,7 @@ export async function discoverProviderModels(payload: {
   apiKey: string;
 }): Promise<{ ok: boolean; models?: DiscoveredModelItem[]; error?: string }> {
   try {
-    const response = await fetch(`${ENGINE_HTTP_URL}/api/providers/discover`, {
+    const response = await fetchEngineWithRetry(`${ENGINE_HTTP_URL}/api/providers/discover`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),

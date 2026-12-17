@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClientWsEvent, EngineWsEvent } from "../../shared/protocol";
 import { ENGINE_WS_URL } from "./engineApi";
+import { ENGINE_STARTUP_GRACE_MS } from "./engineConnection";
 
 export type WsConnectionStatus = "connecting" | "connected" | "disconnected";
 
@@ -24,10 +25,21 @@ export function useGuildSocket({
 
   useEffect(() => {
     let disposed = false;
+    let hasConnected = false;
+    const startedAt = Date.now();
+    const startupTimer = window.setTimeout(() => {
+      if (!disposed && !hasConnected) setStatus("disconnected");
+    }, ENGINE_STARTUP_GRACE_MS);
+
+    const reconnect = () => {
+      if (disposed) return;
+      const booting = !hasConnected && Date.now() - startedAt < ENGINE_STARTUP_GRACE_MS;
+      setStatus(booting ? "connecting" : "disconnected");
+      reconnectTimerRef.current = window.setTimeout(connect, booting ? 500 : 3000);
+    };
 
     const connect = () => {
       if (disposed) return;
-      setStatus("connecting");
 
       try {
         const socket = new WebSocket(url);
@@ -35,6 +47,8 @@ export function useGuildSocket({
 
         socket.onopen = () => {
           if (disposed) return;
+          hasConnected = true;
+          window.clearTimeout(startupTimer);
           setStatus("connected");
         };
 
@@ -57,12 +71,10 @@ export function useGuildSocket({
         socket.onclose = () => {
           if (disposed) return;
           wsRef.current = null;
-          setStatus("disconnected");
-          reconnectTimerRef.current = window.setTimeout(connect, 3000);
+          reconnect();
         };
       } catch {
-        setStatus("disconnected");
-        reconnectTimerRef.current = window.setTimeout(connect, 3000);
+        reconnect();
       }
     };
 
@@ -70,6 +82,7 @@ export function useGuildSocket({
 
     return () => {
       disposed = true;
+      window.clearTimeout(startupTimer);
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }

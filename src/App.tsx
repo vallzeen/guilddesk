@@ -599,6 +599,13 @@ export function App() {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {wsStatus !== "connected" && (
+        <div role="status" aria-live="polite" className="fixed left-1/2 top-3 z-50 -translate-x-1/2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-4 py-2 text-sm shadow-lg">
+          {wsStatus === "connecting"
+            ? "Menghubungkan ke engine..."
+            : "Engine belum terhubung. Mencoba kembali otomatis..."}
+        </div>
+      )}
       {/* Far-left 64px Navigation Rail */}
       <NavigationRail
         activePage={activePage}
@@ -648,7 +655,7 @@ export function App() {
                         : "text-[var(--text-muted)]",
                   ].join(" ")}
                 />
-                <span>Engine ({wsStatus})</span>
+                <span>{wsStatus === "connecting" ? "Menghubungkan ke engine..." : `Engine (${wsStatus})`}</span>
               </span>
             </div>
           </header>

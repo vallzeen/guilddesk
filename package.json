@@ -7,7 +7,12 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "desktop:prepare": "node scripts/prepare-desktop.mjs",
+    "desktop:assets": "npm run desktop:prepare && npm run build",
+    "test:desktop": "node --test scripts/desktop.test.mjs",
+    "test:desktop:release": "node --test scripts/desktop-release.test.mjs",
+    "build:app": "npm run tauri -- build --bundles nsis,msi"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",

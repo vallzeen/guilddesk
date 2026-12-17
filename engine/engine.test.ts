@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { WebSocket } from 'ws';
 import type { ChatGroup, ClientWsEvent, EngineWsEvent, ModelProviderConfig } from '../shared/protocol.js';
@@ -15,6 +15,21 @@ import { ContextManager } from './tools/contextManager.js';
 import { createFsSandbox } from './tools/fsSandbox.js';
 import { discoverProviderModels, modelsEndpointUrl } from './tools/modelDiscovery.js';
 import { webResearch } from './tools/webResearchTool.js';
+import { resolveEnginePaths } from './runtimePaths.js';
+
+test('desktop data paths preserve dev storage and isolate production from the install directory', () => {
+  const cwd = resolve('installation');
+  const roaming = resolve('roaming');
+  assert.equal(resolveEnginePaths({}, cwd, 'win32').databasePath, join(cwd, 'data.local', 'guilddesk.sqlite'));
+  const packaged = resolveEnginePaths({ NODE_ENV: 'production', APPDATA: roaming }, cwd, 'win32');
+  assert.equal(packaged.databasePath, join(roaming, 'GuildDesk', 'guilddesk.sqlite'));
+  assert.equal(packaged.configPath, join(roaming, 'GuildDesk', '.env'));
+  const custom = resolve('custom-data');
+  assert.equal(resolveEnginePaths({ GUILDDESK_DATA_DIR: custom }, cwd, 'win32').databasePath, join(custom, 'guilddesk.sqlite'));
+  const legacy = join(cwd, 'legacy.sqlite');
+  assert.equal(resolveEnginePaths({ NODE_ENV: 'production', APPDATA: roaming, GUILDDESK_DB_PATH: legacy }, cwd, 'win32').databasePath, legacy);
+  assert.equal(resolveEnginePaths({ NODE_ENV: 'production', APPDATA: roaming, GUILDDESK_DB_PATH: 'custom.sqlite' }, cwd, 'win32').databasePath, join(roaming, 'GuildDesk', 'custom.sqlite'));
+});
 
 const groupFor = (directoryPath: string): ChatGroup => ({
   id: 'workspace', name: 'Workspace', directoryPath, initials: 'W', gradientClass: '',

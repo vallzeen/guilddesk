@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import type {
@@ -16,6 +15,7 @@ import { ContextManager } from './tools/contextManager.js';
 import { resolveSandboxPath } from './tools/fsSandbox.js';
 import { discoverProviderModels } from './tools/modelDiscovery.js';
 import { TerminalRunner } from './tools/terminalRunner.js';
+import { resolveEnginePaths } from './runtimePaths.js';
 
 const id = z.string().min(1).max(200);
 const createdAt = z.string().min(1);
@@ -202,7 +202,7 @@ interface ServerOptions {
 }
 
 export async function startServer(options: ServerOptions = {}) {
-  const db = openDatabase(options.databasePath ?? process.env.GUILDDESK_DB_PATH ?? resolve('data.local', 'guilddesk.sqlite'));
+  const db = openDatabase(options.databasePath ?? resolveEnginePaths().databasePath);
   const port = options.port ?? 47821;
   const origins = new Set(options.origins ?? defaultOrigins);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: bodyLimit, perMessageDeflate: false });
