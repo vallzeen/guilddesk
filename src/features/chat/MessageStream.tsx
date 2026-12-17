@@ -264,6 +264,9 @@ const TerminalExecutionCard: React.FC<{
     error: { label: "Gagal", variant: "danger" },
   };
   const st = statusMap[exec.status];
+  const hasOutput = Boolean(exec.stdout || exec.stderr);
+  const isRunning = exec.status === "running";
+  const prompt = /^(?:[a-z]:[\\/]|\\\\)/i.test(exec.cwd) ? ">" : "$";
 
   return (
     <div className="mt-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--terminal-bg)] text-[var(--terminal-text)]">
@@ -271,17 +274,19 @@ const TerminalExecutionCard: React.FC<{
         <div className="flex items-center gap-2 min-w-0">
           <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
           <code className="truncate text-xs font-mono font-medium">
-            $ {exec.command}
+            {prompt} {exec.command}
           </code>
         </div>
         <Badge variant={st.variant}>{st.label}</Badge>
       </div>
 
       <div className="px-3 py-2 text-[11px] font-mono leading-relaxed max-h-48 overflow-y-auto whitespace-pre-wrap break-words">
-        {exec.stdout ? (
-          <span>{exec.stdout}</span>
-        ) : (
+        {exec.stdout && <span>{exec.stdout}</span>}
+        {!hasOutput && isRunning && (
           <span className="opacity-50">Menunggu output terminal...</span>
+        )}
+        {!hasOutput && !isRunning && exec.status !== "waiting_approval" && (
+          <span className="opacity-50">(tidak ada output)</span>
         )}
         {exec.stderr ? (
           <div className="mt-1 text-[var(--status-danger)]">{exec.stderr}</div>

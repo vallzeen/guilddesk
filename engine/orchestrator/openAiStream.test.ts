@@ -2,6 +2,36 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { OpenAiStreamer, completionUrl } from './openAiStream.ts';
 import type { ModelRequest } from './ports.ts';
+import { functionsFor } from './toolPolicy.ts';
+
+for (const apiProtocol of ['openai-chat', 'openai-responses'] as const) {
+  test(`${apiProtocol} preserves search_text schema and round-trips optional search arguments`, async () => {
+    const fn = functionsFor('research', 'planning').find(item => item.name === 'search_text');
+    assert.ok(fn);
+    for (const args of [{ query: 'prefers-reduced-motion' }, { query: '[security]', paths: ['src'], caseSensitive: true }]) {
+      let body: Record<string, unknown> = {};
+      const argumentsJson = JSON.stringify(args);
+      const client = new OpenAiStreamer(async (_url, init) => {
+        body = JSON.parse(String(init?.body));
+        const stream = apiProtocol === 'openai-chat'
+          ? event(chunk({ tool_calls: [{ index: 0, id: 'search-call', type: 'function', function: { name: 'search_text', arguments: argumentsJson } }] }, 'tool_calls')) + 'data: [DONE]\n\n'
+          : event({ type: 'response.output_item.done', item: { type: 'function_call', id: 'search-item', call_id: 'search-call', name: 'search_text', arguments: argumentsJson } })
+            + event({ type: 'response.completed', response: {} });
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      });
+      const input = request();
+      const result = await client.complete({ ...input, model: { ...input.model, apiProtocol }, functions: [fn] }, () => {});
+      const wireTool = (body.tools as Record<string, unknown>[])[0]!;
+      const metadata = apiProtocol === 'openai-chat' ? wireTool.function as Record<string, unknown> : wireTool;
+      assert.equal(metadata.name, 'search_text');
+      assert.equal(metadata.description, fn.description);
+      assert.deepEqual(metadata.parameters, fn.parameters);
+      assert.deepEqual((metadata.parameters as Record<string, unknown>).required, ['query']);
+      if (apiProtocol === 'openai-responses') assert.equal(metadata.strict, false);
+      assert.deepEqual(result.toolCalls, [{ id: 'search-call', name: 'search_text', arguments: argumentsJson }]);
+    }
+  });
+}
 
 export function request(): ModelRequest {
   return {

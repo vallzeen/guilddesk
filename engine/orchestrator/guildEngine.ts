@@ -11,6 +11,7 @@ import { OpenAiStreamer, ProviderStreamError, resolveApiProtocol } from './openA
 import { abortError, checkAbort, TurnManager } from './turnManager.ts';
 import { argumentsObject, CANONICAL_ROLES, functionsFor, groupDirectory, OrchestratorError, parseTool, scopedPath, text, toolAllowed } from './toolPolicy.ts';
 import type { Phase } from './toolPolicy.ts';
+import { terminalEnvironmentContext, terminalFailureHint } from '../tools/terminalRunner.ts';
 
 export interface GuildEngineOptions {
   repository: RepositoryPort;
@@ -874,6 +875,7 @@ export class GuildEngine {
           customPrompt,
           roleIdentity,
           `PHASE=${phase}`,
+          terminalEnvironmentContext(),
           workspaceSummary,
           instruction,
           writeCodePolicy,
@@ -1011,7 +1013,8 @@ export class GuildEngine {
             const errText = error instanceof Error && error.message === 'File not found in workspace'
               ? 'File not found in workspace'
               : safeError(error);
-            result = { error: errText };
+            const hint = call.name === 'run_terminal' && error instanceof Error ? terminalFailureHint(error.message) : undefined;
+            result = { error: errText, ...(hint ? { hint } : {}) };
           }
           if (failed) {
             const count = (consecutiveToolErrors.get(errorKey) ?? 0) + 1;
@@ -1019,6 +1022,7 @@ export class GuildEngine {
             if (count >= 2) {
               repeatedFailureStop = true;
               result = {
+                ...(result as { error: string; hint?: string }),
                 error: `${(result as { error: string }).error} (Batas pengulangan error tool yang sama tercapai; hentikan percobaan ulang.)`,
               };
             }
@@ -1130,10 +1134,17 @@ export class GuildEngine {
     if (!toolAllowed(request.name, agent.role, phase)) throw new OrchestratorError('Tool denied');
     const isMutating = request.name === 'write_file' || request.name === 'patch_file' || request.name === 'run_terminal';
     const run = async (): Promise<ToolResult | { rejected: true }> => {
-      const group = request.name === 'read_file' || request.name === 'list_files'
+      const group = request.name === 'read_file' || request.name === 'list_files' || request.name === 'search_text'
         ? await this.group(flow.groupId)
         : await this.assertApproved(flow);
       if (request.name === 'run_terminal') return this.terminal(flow, agent, request.command, group);
+      if (request.name === 'search_text') {
+        const scoped = parseTool(request.name, { ...request }, group.directoryPath);
+        const result = await this.tools.execute(scoped, { groupId: flow.groupId, cwd: group.directoryPath, signal: flow.signal, onOutput() {} });
+        checkAbort(flow.signal);
+        if (result.kind !== 'file' || typeof result.content !== 'string' || result.fileDiffs?.length) throw new OrchestratorError('Invalid search tool result');
+        return result;
+      }
       // Parse ulang scope di titik dispatch agar port tidak pernah menerima path di luar grup.
       const scoped = request.name === 'list_files' && request.path === group.directoryPath
         ? { ...request, path: group.directoryPath }
@@ -1248,7 +1259,8 @@ export class GuildEngine {
       execution.stderr = result.stderr;
       execution.exitCode = result.exitCode;
       execution.status = result.exitCode === 0 ? 'success' : 'error';
-      return result;
+      const hint = result.exitCode !== 0 ? terminalFailureHint(`${result.stdout}\n${result.stderr}`) : undefined;
+      return { ...result, ...(hint ? { hint } : {}) };
     } catch (error) {
       execution.status = 'error';
       execution.stderr += flow.signal.aborted ? '\nStopped by user.' : '\nTerminal adapter failed.';

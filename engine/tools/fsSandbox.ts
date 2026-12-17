@@ -9,6 +9,17 @@ import type { ChatGroup, FileDiffSummary } from '../../shared/protocol.js';
 
 const maxTextBytes = 1024 * 1024;
 
+export interface SearchTextOptions {
+  query: string;
+  paths?: string[];
+  caseSensitive?: boolean;
+}
+
+export interface SearchTextResult {
+  matches: { path: string; line: number; text: string }[];
+  truncated: boolean;
+}
+
 function inside(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
@@ -133,10 +144,65 @@ export function createFsSandbox(group: Pick<ChatGroup, 'directoryPath'>) {
       .sort((left, right) => left.name.localeCompare(right.name));
   }
 
+  function search_text({ query, paths = ['.'], caseSensitive = false }: SearchTextOptions): SearchTextResult {
+    if (typeof query !== 'string' || !query.trim()) throw new Error('Search query must not be empty.');
+    const roots = paths.map(input => resolveSandboxPath(group, input));
+    const result: SearchTextResult = { matches: [], truncated: false };
+    const excluded = new Set(['node_modules', '.git', 'dist']);
+    const visited = new Set<string>();
+    const needle = caseSensitive ? query : query.toLowerCase();
+    let entries = 0;
+    let bytesRead = 0;
+    let stopped = false;
+
+    function visit(input: string) {
+      if (stopped) return;
+      const { target, relative } = resolveSandboxPath(group, input);
+      if (relative.split(path.sep).some(part => excluded.has(part.toLowerCase())) || visited.has(target)) return;
+      visited.add(target);
+      if (++entries > 10_000) {
+        result.truncated = stopped = true;
+        return;
+      }
+      const info = lstatSync(target);
+      if (info.isDirectory()) {
+        for (const entry of list_dir(relative || '.')) {
+          if (stopped) break;
+          if (!excluded.has(entry.name.toLowerCase())) visit(path.join(relative, entry.name));
+        }
+        return;
+      }
+      if (!info.isFile()) return;
+      if (info.size > maxTextBytes) { result.truncated = true; return; }
+      if (bytesRead + info.size > 32 * maxTextBytes) {
+        result.truncated = stopped = true;
+        return;
+      }
+      const bytes = readSandboxBytes(group, relative, maxTextBytes);
+      bytesRead += bytes.length;
+      let content: string;
+      try { content = decodeText(bytes); } catch { return; } // Lewati file biner/non-UTF-8.
+      if (/[\x00-\x08\x0e-\x1f]/.test(content)) return;
+      for (const [index, line] of content.split(/\r?\n/).entries()) {
+        if (!(caseSensitive ? line : line.toLowerCase()).includes(needle)) continue;
+        if (result.matches.length === 100) {
+          result.truncated = stopped = true;
+          break;
+        }
+        result.matches.push({ path: relative.split(path.sep).join('/'), line: index + 1, text: line.slice(0, 1000) });
+        if (line.length > 1000) result.truncated = true;
+      }
+    }
+
+    for (const root of roots) visit(root.relative || '.');
+    return result;
+  }
+
   return {
     list_dir,
     list_files: list_dir,
     read_file,
+    search_text,
     write_file,
     patch_file(filePath: string, source: string): FileDiffSummary {
       if (Buffer.byteLength(source) > maxTextBytes) throw new Error('Patch exceeds the size limit.');

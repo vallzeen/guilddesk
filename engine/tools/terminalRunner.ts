@@ -3,6 +3,22 @@ import { randomUUID } from 'node:crypto';
 import type { ChatGroup, EngineWsEvent, TerminalExecution } from '../../shared/protocol.js';
 import { resolveSandboxPath } from './fsSandbox.js';
 
+export function terminalEnvironmentContext(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') {
+    return 'Lingkungan Terminal: Windows (cmd.exe). DILARANG memakai perintah POSIX/Linux seperti grep, cat, ls, head, tail, sed, awk, touch, rm -rf, atau test -f. Gunakan tool internal (list_files, read_file, search_text) atau perintah Windows/lintas platform seperti findstr /n, dir, type, atau node -e.';
+  }
+  const os = platform === 'darwin' ? 'macOS' : platform === 'linux' ? 'Linux' : platform;
+  const shell = platform === 'android' ? '/system/bin/sh' : '/bin/sh';
+  return `Lingkungan Terminal: ${os} (${shell}). Gunakan tool internal (list_files, read_file, search_text) untuk membaca dan mencari file, atau perintah yang sesuai dengan shell ini.`;
+}
+
+export function terminalFailureHint(output: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform === 'win32' && /is not recognized as an internal or external command/i.test(output)) {
+    return 'Command POSIX tidak tersedia di Windows cmd.exe. Gunakan search_text/read_file/list_files atau findstr/node -e.';
+  }
+  return undefined;
+}
+
 interface Job {
   group: ChatGroup;
   execution: TerminalExecution;

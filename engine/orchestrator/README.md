@@ -145,11 +145,13 @@ tepat satu event `notify:sound` dengan alasan `agent_reply`.
 
 | Fase/role | Tool yang diizinkan |
 | --- | --- |
-| Planning semua role | `read_file`; product juga research/proposal functions. |
-| Execution frontend/coder | `read_file`, `write_file`, `patch_file`, `run_terminal`; wajib current plan approved. |
-| Execution lead | `read_file`, `delegate_work`; tidak punya hak tulis/terminal. |
-| Audit security | `read_file`, `audit_findings`; tanpa writes/terminal. |
-| Review reviewer | `read_file`, `run_terminal`; wajib current plan approved untuk terminal. |
+| Planning semua role | `list_files`, `read_file`, `search_text`; product juga research/proposal functions. |
+| Execution semua role | `list_files`, `read_file`, `search_text` tanpa approval; tambahan sesuai role di bawah. |
+| Execution frontend/coder | `write_file`, `patch_file`, `run_terminal`; wajib current plan approved. |
+| Execution lead | `delegate_work`; tidak punya hak tulis/terminal. |
+| Execution reviewer | `run_terminal`; wajib current plan approved. |
+| Audit security | `list_files`, `read_file`, `search_text`, `audit_findings`; tanpa writes/terminal. |
+| Review reviewer | `list_files`, `read_file`, `search_text`, `run_terminal`; wajib current plan approved untuk terminal. |
 | Final summary | Tanpa tools. |
 
 Pengecekan terjadi di dispatcher, bukan hanya prompt/schema. Semua file request menerima
@@ -159,6 +161,19 @@ replace exact dan melaporkan error jika target tidak cocok. File tool mengembali
 `{ kind: 'file', content, fileDiffs? }`, dengan angka additions/deletions nyata dari adapter.
 Terminal mengembalikan `{ kind: 'terminal', stdout, stderr, exitCode }` setelah proses
 selesai, dan memanggil `context.onOutput('stdout' | 'stderr', chunk)` selama proses.
+
+`search_text` menerima `{ query, paths?, caseSensitive? }`: pencarian literal rekursif,
+default case-insensitive dari root workspace. `content` berisi JSON
+`{ matches: [{ path, line, text }], truncated }`, dengan path relatif dan nomor baris
+mulai dari 1. Batas: 100 hasil, 1000 karakter per baris, file UTF-8 maksimal 1 MiB,
+10.000 entri dan total pembacaan 32 MiB. `truncated` menandai hasil atau pemindaian
+yang dibatasi. `node_modules`, `.git`, `dist`, file biner, dan direktori symlink/junction
+dilewati; path eksplisit yang keluar sandbox atau melewati link ditolak.
+
+System prompt dan deskripsi `run_terminal` menyertakan OS/shell engine (Windows
+`cmd.exe`, atau shell default Node `/bin/sh` pada Linux/macOS). Jika command Windows
+gagal dengan `is not recognized as an internal or external command`, payload tool
+menambahkan `hint` agar model beralih ke tool internal atau perintah Windows.
 
 Mode `safe` membuat `TerminalExecution` waiting_approval, lalu menunggu
 `terminal:decide` dengan pasangan group/exec ID tepat. Mode `auto` melewati approval

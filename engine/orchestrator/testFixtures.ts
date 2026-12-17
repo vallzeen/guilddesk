@@ -51,6 +51,7 @@ export class TestTools implements ToolPort {
     }
     if (request.name === 'list_files') return { kind: 'file', content: JSON.stringify([...this.files.keys()].map((name) => ({ name, type: 'file' }))) };
     if (request.name === 'read_file') return { kind: 'file', content: this.files.get(request.path) ?? 'fixture README' };
+    if (request.name === 'search_text') return { kind: 'file', content: JSON.stringify({ matches: [], truncated: false }) };
     const previous = this.files.get(request.path);
     const content = request.name === 'write_file' ? request.content : (previous ?? '').replace(request.search, request.replace);
     this.files.set(request.path, content);

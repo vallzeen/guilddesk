@@ -859,6 +859,7 @@ export class OpenAiStreamer implements ModelPort {
         name: fn.name,
         description: fn.description,
         parameters: fn.parameters,
+        strict: false,
       }));
       const reasoningEffort = request.agent.reasoningLevel === 'off' ? 'none' : request.agent.reasoningLevel;
 

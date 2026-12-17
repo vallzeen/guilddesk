@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { CoreAgentRole } from '../../shared/protocol.ts';
 import type { FunctionMetadata, ToolRequest } from './ports.ts';
 import { isRecord } from './ports.ts';
+import { terminalEnvironmentContext } from '../tools/terminalRunner.ts';
 
 export type Phase = 'planning' | 'execution' | 'audit' | 'review' | 'summary';
 
@@ -53,6 +54,21 @@ export function scopedPath(directory: string, target: string): string {
 
 export function parseTool(name: string, args: Record<string, unknown>, cwd: string): ToolRequest {
   if (name === 'run_terminal') return { name, command: text(args, 'command') };
+  if (name === 'search_text') {
+    if (args.paths !== undefined && (!Array.isArray(args.paths) || !args.paths.every(item => typeof item === 'string' && item.trim()))) {
+      throw new OrchestratorError('Invalid argument: paths');
+    }
+    if (args.caseSensitive !== undefined && typeof args.caseSensitive !== 'boolean') throw new OrchestratorError('Invalid argument: caseSensitive');
+    return {
+      name, query: text(args, 'query'),
+      ...(args.paths === undefined ? {} : { paths: (args.paths as string[]).map(input => {
+        if (['.', './', '/', '\\'].includes(input)) return groupDirectory(cwd);
+        if (input === groupDirectory(cwd)) return input;
+        return scopedPath(cwd, input);
+      }) }),
+      ...(args.caseSensitive === undefined ? {} : { caseSensitive: args.caseSensitive as boolean }),
+    };
+  }
   if (name === 'list_files') {
     const raw = typeof args.path === 'string' ? args.path.trim() : '';
     if (!raw || raw === '.' || raw === './' || raw === '/' || raw === '\\') {
@@ -69,7 +85,7 @@ export function parseTool(name: string, args: Record<string, unknown>, cwd: stri
 
 export function toolAllowed(name: string, role: string, phase: Phase): boolean {
   if (phase === 'summary') return false;
-  if (name === 'read_file' || name === 'list_files') return true;
+  if (name === 'read_file' || name === 'list_files' || name === 'search_text') return true;
   if (name === 'run_terminal') {
     return (
       (phase === 'execution' && ['frontend', 'coder', 'reviewer'].includes(role)) ||
@@ -87,9 +103,12 @@ function fn(name: string, description: string, properties: Record<string, unknow
 export const TOOL_FUNCTIONS: FunctionMetadata[] = [
   fn('list_files', 'List files and directories inside the group directory. Omit path or pass "." for root.', { path: string }, []),
   fn('read_file', 'Read a file inside the group directory.', { path: string }),
+  fn('search_text', 'Search literal text recursively inside the group directory without a shell. Returns matches {path,line,text} (1-based lines), capped at 100 matches and 1000 characters per line, plus truncated. Defaults to case-insensitive and the workspace root; skips node_modules, .git, dist and binary files.', {
+    query: string, paths: { type: 'array', items: string }, caseSensitive: { type: 'boolean' },
+  }, ['query']),
   fn('write_file', 'Write a file inside the approved plan.', { path: string, content: string }),
   fn('patch_file', 'Replace exact text inside a file.', { path: string, search: string, replace: string }),
-  fn('run_terminal', 'Run a command in the group directory; safe mode needs approval.', { command: string }),
+  fn('run_terminal', `Run a command in the group directory; safe mode needs approval. ${terminalEnvironmentContext()}`, { command: string }),
 ];
 
 export function functionsFor(role: string, phase: Phase): FunctionMetadata[] {

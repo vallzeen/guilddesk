@@ -557,19 +557,19 @@ test('chat approval transitions planning -> execution, exposes role tools in Saf
 
   assert.deepEqual(
     functionsFor('coder', 'execution').map((f) => f.name),
-    ['list_files', 'read_file', 'write_file', 'patch_file', 'run_terminal'],
+    ['list_files', 'read_file', 'search_text', 'write_file', 'patch_file', 'run_terminal'],
   );
   assert.deepEqual(
     functionsFor('frontend', 'execution').map((f) => f.name),
-    ['list_files', 'read_file', 'write_file', 'patch_file', 'run_terminal'],
+    ['list_files', 'read_file', 'search_text', 'write_file', 'patch_file', 'run_terminal'],
   );
   assert.deepEqual(
     functionsFor('reviewer', 'execution').map((f) => f.name),
-    ['list_files', 'read_file', 'run_terminal'],
+    ['list_files', 'read_file', 'search_text', 'run_terminal'],
   );
   assert.deepEqual(
     functionsFor('security', 'execution').map((f) => f.name),
-    ['list_files', 'read_file'],
+    ['list_files', 'read_file', 'search_text'],
   );
 
   const f = fixtures('safe');
@@ -603,7 +603,7 @@ test('chat approval transitions planning -> execution, exposes role tools in Saf
   });
 
   assert.equal((await f.repository.getGroup('g'))?.planApproved, true);
-  assert.deepEqual(seenTools.coder, ['list_files', 'read_file', 'write_file', 'patch_file', 'run_terminal']);
+  assert.deepEqual(seenTools.coder, ['list_files', 'read_file', 'search_text', 'write_file', 'patch_file', 'run_terminal']);
   const toolLog = (await f.repository.listMessages('g')).find((m) => m.content.startsWith('Tool write_file:'));
   assert.ok(toolLog);
   assert.match(toolLog.content, /"lines":/);

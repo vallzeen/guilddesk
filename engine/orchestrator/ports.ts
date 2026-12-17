@@ -7,6 +7,7 @@ import type { EngineDatabase } from '../db/index.ts';
 import { loadAttachment, type LoadedAttachment } from '../tools/attachmentLoader.ts';
 import type { ContextManager } from '../tools/contextManager.ts';
 import { createFsSandbox } from '../tools/fsSandbox.ts';
+import type { SearchTextOptions } from '../tools/fsSandbox.ts';
 import type { TerminalRunner } from '../tools/terminalRunner.ts';
 import { webResearch } from '../tools/webResearchTool.ts';
 
@@ -27,13 +28,14 @@ export interface RepositoryPort {
 export type ToolRequest =
   | { name: 'list_files'; path: string }
   | { name: 'read_file'; path: string }
+  | ({ name: 'search_text' } & SearchTextOptions)
   | { name: 'write_file'; path: string; content: string }
   | { name: 'patch_file'; path: string; search: string; replace: string }
   | { name: 'run_terminal'; command: string };
 
 export type ToolResult =
   | { kind: 'file'; content: string; fileDiffs?: FileDiffSummary[] }
-  | { kind: 'terminal'; stdout: string; stderr: string; exitCode: number };
+  | { kind: 'terminal'; stdout: string; stderr: string; exitCode: number; hint?: string };
 
 export interface ToolContext {
   groupId: string;
@@ -177,6 +179,9 @@ export function createWorkspaceToolPort(options: WorkspaceToolAdapterOptions): W
           const relPath = path.relative(context.cwd, request.path) || request.path;
           const content = sandbox.read_file(relPath);
           return { kind: 'file', content };
+        }
+        case 'search_text': {
+          return { kind: 'file', content: JSON.stringify(sandbox.search_text(request)) };
         }
         case 'write_file': {
           const relPath = path.relative(context.cwd, request.path) || request.path;
