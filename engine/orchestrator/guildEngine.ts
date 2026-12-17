@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readdirSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
 import type {
   AgentProfileConfig, ChatGroup, ChatMessage, ClientWsEvent, CoreAgentRole, EngineWsEvent,
   FileDiffSummary, ModelProviderConfig, PlanProposal, TerminalExecution, WarningNoteItem,
@@ -28,8 +29,35 @@ interface Flow {
   terminalRejected: boolean;
 }
 interface Delegation { ui: boolean; validationCommands: string[] }
-interface AgentOutcome { content: string; delegation?: Delegation; audited: boolean }
+interface AgentOutcome {
+  content: string;
+  delegation?: Delegation;
+  audited: boolean;
+  proposedPlan?: boolean;
+  handoffTarget?: string;
+}
 interface TerminalWaiter { execId: string; decide: (approved: boolean) => void }
+interface CachedFileRead { mtimeMs: number; size: number; readAt: number; contentLength: number }
+
+export const MAX_HANDOFF_HOPS = 8;
+export const MAX_REPAIR_CYCLES = 2;
+const READ_CACHE_TTL_MS = 10 * 60_000;
+const HANDOFF_LINE_REGEX = /^(?:>?\s*)?NEXT:\s*(USER|@?[\p{L}\p{N}_-]+)\s*$/iu;
+
+export function parseDirectHandoff(content: string): { target: string; cleanedContent: string } | undefined {
+  const lines = content.split(/\r?\n/);
+  let lastIdx = lines.length - 1;
+  while (lastIdx >= 0 && !lines[lastIdx]!.trim()) lastIdx -= 1;
+  if (lastIdx < 0) return undefined;
+  const match = HANDOFF_LINE_REGEX.exec(lines[lastIdx]!.trim());
+  if (!match) return undefined;
+  const rawTarget = match[1]!.trim();
+  const cleanedContent = lines.slice(0, lastIdx).join('\n').trimEnd();
+  if (rawTarget.toUpperCase() === 'USER') {
+    return { target: 'USER', cleanedContent };
+  }
+  return { target: rawTarget.replace(/^@/, '').toLowerCase(), cleanedContent };
+}
 
 /** Text mention hanya memilih agent; isi balasan agent tidak pernah menjadi router. */
 export function routeMentions(content: string, mentions: string[], agents: AgentProfileConfig[]): AgentProfileConfig[] {
@@ -250,6 +278,7 @@ export class GuildEngine {
   private emitter: (event: EngineWsEvent) => void;
   private maxToolRounds: number;
   private terminalWaiters = new Map<string, TerminalWaiter>();
+  private readFileCache = new Map<string, Map<string, CachedFileRead>>();
 
   constructor(options: GuildEngineOptions) {
     this.repository = options.repository;
@@ -264,7 +293,10 @@ export class GuildEngine {
   async handle(event: ClientWsEvent): Promise<void> {
     // Control events tidak boleh menunggu giliran yang sedang menunggu approval/IO.
     if (event.type === 'chat:stop') { this.turns.stop(event.groupId); return; }
-    if (event.type === 'chat:clear') { return; }
+    if (event.type === 'chat:clear') {
+      this.readFileCache.delete(event.groupId);
+      return;
+    }
     if (event.type === 'terminal:decide') {
       const waiter = this.terminalWaiters.get(event.groupId);
       if (!waiter || waiter.execId !== event.execId) throw new OrchestratorError('Terminal approval is stale or belongs to another group');
@@ -439,22 +471,110 @@ export class GuildEngine {
       }
 
       const workers: AgentProfileConfig[] = [];
+      let lastAgent: AgentProfileConfig | undefined;
+      let lastOutcome: AgentOutcome | undefined;
       for (const agent of selected) {
         const execution = ['frontend', 'coder'].includes(agent.role) && await this.approved(flow);
         if (execution && !workers.length) await this.executionTeam(selected.filter((item) => ['frontend', 'coder'].includes(item.role)));
-        await this.runAgent(flow, agent, execution ? 'execution' : 'planning', execution
+        const outcome = await this.runAgent(flow, agent, execution ? 'execution' : 'planning', execution
           ? 'Kerjakan mention pengguna dalam rencana yang sudah disetujui.'
           : 'Tanggapi mention pengguna secara read-only. Product boleh mengusulkan plan baru; handoff teks bukan izin eksekusi.');
+        lastAgent = agent;
+        lastOutcome = outcome;
         if (execution) workers.push(agent);
         if (flow.terminalRejected) break;
       }
-      if (workers.length) await this.execute(flow, workers);
+      if (workers.length) {
+        await this.execute(flow, workers);
+      } else if (selected.length === 1 && lastAgent && lastOutcome?.handoffTarget && lastOutcome.handoffTarget !== 'USER' && !lastOutcome.proposedPlan) {
+        await this.runHandoffChain(flow, lastAgent, lastOutcome);
+      }
+    }
+  }
+
+  private async resolveHandoffAgent(target: string): Promise<AgentProfileConfig | undefined> {
+    const token = target.replace(/^@/, '').toLowerCase();
+    const agents = (await this.repository.listAgents()).filter((a) => a.enabled);
+    return (
+      agents.find((a) => a.handle.replace(/^@/, '').toLowerCase() === token) ??
+      agents.find((a) => a.role === token) ??
+      agents.find((a) => a.id.toLowerCase() === token)
+    );
+  }
+
+  private async runHandoffChain(flow: Flow, initialAgent: AgentProfileConfig, initialOutcome: AgentOutcome): Promise<void> {
+    let currentAgent = initialAgent;
+    let currentOutcome = initialOutcome;
+    let hops = 0;
+    let repairCycles = 0;
+
+    while (hops < MAX_HANDOFF_HOPS) {
+      checkAbort(flow.signal);
+      if (flow.terminalRejected || currentOutcome.proposedPlan) break;
+      const target = currentOutcome.handoffTarget;
+      if (!target || target === 'USER') break;
+
+      let nextAgent = await this.resolveHandoffAgent(target);
+      if (!nextAgent || nextAgent.id === currentAgent.id) break;
+
+      const isQaToBuilder =
+        ['security', 'reviewer'].includes(currentAgent.role) &&
+        ['coder', 'frontend'].includes(nextAgent.role);
+      if (isQaToBuilder) {
+        repairCycles += 1;
+        if (repairCycles > MAX_REPAIR_CYCLES) {
+          const lead = await this.resolveHandoffAgent('lead');
+          if (lead && lead.id !== currentAgent.id) {
+            await this.runAgent(
+              flow,
+              lead,
+              'summary',
+              'Batas siklus perbaikan otomatis (2x) telah tercapai. Ringkas progres terakhir dan langkah selanjutnya untuk pengguna, lalu akhiri dengan NEXT: USER.',
+            );
+          }
+          break;
+        }
+      }
+
+      const isApproved = await this.approved(flow);
+      let nextPhase: Phase = 'planning';
+      let nextInstruction = 'Lanjutkan hasil serah terima dari rekan tim sebelumnya sesuai peran Anda.';
+      if (nextAgent.role === 'lead') {
+        nextPhase = 'summary';
+        nextInstruction = 'Rangkum hasil kerja seluruh tim untuk pengguna secara ringkas dan akhiri dengan NEXT: USER.';
+      } else if (nextAgent.role === 'security' && isApproved) {
+        nextPhase = 'audit';
+        nextInstruction = 'Audit perubahan yang diserahkan rekan tim dan laporkan temuan keamanan.';
+      } else if (nextAgent.role === 'reviewer' && isApproved) {
+        nextPhase = 'review';
+        nextInstruction = 'Tinjau kualitas dan verifikasi perubahan yang diserahkan rekan tim.';
+      } else if (['frontend', 'coder'].includes(nextAgent.role) && isApproved) {
+        nextPhase = 'execution';
+        nextInstruction = 'Kerjakan bagian implementasi sesuai serah terima dalam rencana yang sudah disetujui.';
+      } else if (nextAgent.role === 'product') {
+        nextPhase = 'planning';
+        nextInstruction = 'Susun rencana atau ajukan pertanyaan klarifikasi berdasarkan hasil rekan tim. Gunakan propose_plan bila konteks sudah cukup.';
+      }
+
+      hops += 1;
+      currentAgent = nextAgent;
+      currentOutcome = await this.runAgent(flow, currentAgent, nextPhase, nextInstruction);
     }
   }
 
   private async plan(flow: Flow, note: string): Promise<void> {
-    await this.runAgent(flow, await this.role('lead'), 'planning', `${note}\nArahkan product berdiskusi dengan pengguna. Jangan delegasi builder.`);
-    await this.runAgent(flow, await this.role('product'), 'planning', `${note}\nAjukan pertanyaan bila belum jelas. Gunakan request_research bila perlu. Hanya propose_plan yang membuat proposal, setelah konteks cukup.`);
+    const lead = await this.role('lead');
+    const leadOutcome = await this.runAgent(flow, lead, 'planning', `${note}\nPecah arah awal dan serahkan langsung ke spesialis pertama (mis. NEXT: @research atau NEXT: @product). Jangan delegasi builder sebelum rencana disetujui.`);
+    if (leadOutcome.handoffTarget === 'USER' || leadOutcome.proposedPlan) return;
+    if (leadOutcome.handoffTarget) {
+      await this.runHandoffChain(flow, lead, leadOutcome);
+      return;
+    }
+    const product = await this.role('product');
+    const productOutcome = await this.runAgent(flow, product, 'planning', `${note}\nAjukan pertanyaan bila belum jelas. Gunakan request_research bila perlu. Hanya propose_plan yang membuat proposal, setelah konteks cukup.`);
+    if (productOutcome.handoffTarget && productOutcome.handoffTarget !== 'USER' && !productOutcome.proposedPlan) {
+      await this.runHandoffChain(flow, product, productOutcome);
+    }
   }
 
   private async decidePlan(flow: Flow, event: Extract<ClientWsEvent, { type: 'plan:decide' }>): Promise<void> {
@@ -512,6 +632,8 @@ export class GuildEngine {
     const workspaceSummary = !isGreeting && groupInfo ? readWorkspaceSummary(groupInfo.directoryPath) : undefined;
     const customPrompt = agent.systemPrompt.trim();
     const roleIdentity = `Anda adalah ${agent.displayName} (${agent.handle}) dalam tim kolaborasi GuildDesk.`;
+    const handoffGuide =
+      'Serah Terima (Handoff): Di baris paling akhir respons Anda, tulis tepat satu penanda: `NEXT: @nama_agent` untuk menyerahkan langsung ke spesialis berikutnya (mis. `@research` -> `NEXT: @product`, `@product` -> `NEXT: @coder`/`@frontend`, `@coder` -> `NEXT: @security`, `@security` -> `NEXT: @reviewer`), `NEXT: @lead` hanya bila seluruh kerja & QA selesai untuk kesimpulan akhir, atau `NEXT: USER` bila butuh jawaban/persetujuan pengguna.';
     const systemContent = isGreeting
       ? [
           customPrompt,
@@ -524,6 +646,7 @@ export class GuildEngine {
           `PHASE=${phase}`,
           workspaceSummary,
           instruction,
+          handoffGuide,
           'Gunakan function calls yang tersedia sesuai kebutuhan. Jangan mengeksekusi blok kode secara langsung. Perencanaan, audit, dan ringkasan bersifat read-only.',
         ].filter(Boolean).join('\n\n');
 
@@ -624,6 +747,7 @@ export class GuildEngine {
             const args = argumentsObject(call.arguments);
             if (call.name === 'propose_plan' && agent.role === 'product' && phase === 'planning') {
               result = await this.propose(flow, agent, args);
+              outcome.proposedPlan = true;
             } else if (call.name === 'request_research' && agent.role === 'product' && phase === 'planning') {
               const research = await this.runAgent(flow, await this.role('research'), 'planning', `Research read-only sebelum plan. Konteks revisi ada di transkrip. Pertanyaan product: ${text(args, 'question')}`);
               result = { research: research.content };
@@ -671,6 +795,21 @@ export class GuildEngine {
       }
       throw new OrchestratorError('Tool loop limit exceeded');
     } finally {
+      if (message.content.trim()) {
+        const parsedHandoff = parseDirectHandoff(message.content);
+        if (parsedHandoff) {
+          outcome.handoffTarget = parsedHandoff.target;
+          if (parsedHandoff.target === 'USER') {
+            message.content = parsedHandoff.cleanedContent;
+          } else {
+            const badgeLine = `→ diserahkan ke @${parsedHandoff.target}`;
+            message.content = parsedHandoff.cleanedContent
+              ? `${parsedHandoff.cleanedContent}\n\n${badgeLine}`
+              : badgeLine;
+          }
+          outcome.content = message.content;
+        }
+      }
       message.isStreaming = false;
       const isEmpty =
         !message.content.trim() &&
@@ -732,9 +871,53 @@ export class GuildEngine {
       if (request.name === 'run_terminal') return this.terminal(flow, agent, request.command, group);
       // Parse ulang scope di titik dispatch agar port tidak pernah menerima path di luar grup.
       const scoped = { ...request, path: scopedPath(group.directoryPath, request.path) };
+      if (scoped.name === 'read_file') {
+        try {
+          const stat = statSync(scoped.path);
+          if (stat.isFile()) {
+            const groupCache = this.readFileCache.get(flow.groupId);
+            const cached = groupCache?.get(scoped.path);
+            if (
+              cached &&
+              cached.mtimeMs === stat.mtimeMs &&
+              cached.size === stat.size &&
+              Date.now() - cached.readAt < READ_CACHE_TTL_MS
+            ) {
+              return {
+                kind: 'file',
+                content: `[Cached] File "${path.basename(scoped.path)}" (${cached.contentLength} karakter) baru saja dibaca dan belum berubah sejak terakhir dibaca. Gunakan konteks yang sudah ada tanpa membaca ulang.`,
+              };
+            }
+          }
+        } catch {
+          // Non-existent or virtual file path; let tool adapter handle it
+        }
+      } else if (scoped.name === 'write_file' || scoped.name === 'patch_file') {
+        this.readFileCache.get(flow.groupId)?.delete(scoped.path);
+      }
       const result = await this.tools.execute(scoped, { groupId: flow.groupId, cwd: group.directoryPath, signal: flow.signal, onOutput() {} });
       checkAbort(flow.signal);
       if (result.kind !== 'file' || typeof result.content !== 'string') throw new OrchestratorError('Invalid file tool result');
+      if (scoped.name === 'read_file') {
+        try {
+          const stat = statSync(scoped.path);
+          if (stat.isFile()) {
+            let groupCache = this.readFileCache.get(flow.groupId);
+            if (!groupCache) {
+              groupCache = new Map();
+              this.readFileCache.set(flow.groupId, groupCache);
+            }
+            groupCache.set(scoped.path, {
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+              readAt: Date.now(),
+              contentLength: result.content.length,
+            });
+          }
+        } catch {
+          // Virtual path in tests; ignore cache
+        }
+      }
       if (result.fileDiffs) {
         for (const diff of result.fileDiffs) {
           scopedPath(group.directoryPath, diff.filePath);

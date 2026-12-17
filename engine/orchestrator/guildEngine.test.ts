@@ -465,3 +465,83 @@ test('runAgent reuses single bubble across tool loops, caps repeated identical e
   assert.match(popBubbles[0]!.content, /Membaca file\.\.\./);
   assert.match(popBubbles[0]!.content, /Selesai membaca\./);
 });
+
+
+test('direct peer handoff routes @lead -> @research -> @product -> USER without bouncing to @lead, ignores mid-text mentions, and caches unchanged read_file', async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { parseDirectHandoff } = await import('./guildEngine.ts');
+
+  assert.equal(parseDirectHandoff('Sesuai rencana @product sebelumnya, mari lanjut.'), undefined);
+  assert.deepEqual(
+    parseDirectHandoff('Riset selesai.\nNEXT: @product'),
+    { target: 'product', cleanedContent: 'Riset selesai.' },
+  );
+  assert.deepEqual(
+    parseDirectHandoff('Apakah sudah sesuai?\nNEXT: USER'),
+    { target: 'USER', cleanedContent: 'Apakah sudah sesuai?' },
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'guilddesk-handoff-'));
+  writeFileSync(join(dir, 'app.ts'), 'export const x = 1;\n');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const f = fixtures();
+  await f.repository.saveGroup({ ...(await f.repository.getGroup('g'))!, directoryPath: dir });
+  const order: string[] = [];
+  let toolExecCount = 0;
+
+  const engine = new GuildEngine({
+    repository: f.repository,
+    tools: {
+      async execute() {
+        toolExecCount += 1;
+        return { kind: 'file', content: 'export const x = 1;\n' };
+      },
+    },
+    model: {
+      async complete(req, onDelta) {
+        order.push(req.agent.role);
+        if (req.agent.role === 'lead') {
+          const text = 'Arahan awal siap, silakan mulai riset.\nNEXT: @research';
+          onDelta(text);
+          return reply(text);
+        }
+        if (req.agent.role === 'research') {
+          const alreadyRead = req.messages.filter((m) => m.role === 'tool').length;
+          if (alreadyRead < 2) {
+            return reply('', [call('read_file', { path: 'app.ts' })]);
+          }
+          const text = 'Riset selesai (mengacu masukan @coder sebelumnya).\nNEXT: @product';
+          onDelta(text);
+          return reply(text);
+        }
+        if (req.agent.role === 'product') {
+          const text = 'Apakah fitur ini perlu autentikasi?\nNEXT: USER';
+          onDelta(text);
+          return reply(text);
+        }
+        return reply('Unexpected');
+      },
+    },
+    emit() {},
+  });
+
+  await engine.handle({
+    type: 'chat:send',
+    groupId: 'g',
+    content: 'buat fitur laporan baru',
+    mentions: [],
+    attachments: [],
+  });
+
+  assert.deepEqual(order, ['lead', 'research', 'research', 'research', 'product']);
+  assert.equal(toolExecCount, 1);
+
+  const msgs = await f.repository.listMessages('g');
+  const leadMsg = msgs.find((m) => m.agentId === 'lead');
+  const productMsg = msgs.find((m) => m.agentId === 'product');
+  assert.match(leadMsg?.content ?? '', /→ diserahkan ke @research$/);
+  assert.doesNotMatch(productMsg?.content ?? '', /NEXT:\s*USER/i);
+});

@@ -63,7 +63,7 @@ test('abort cancels reader segera meskipun fetch stub mengabaikan signal', async
 
 test('truncated, malformed, provider errors dan finish length/filter gagal tanpa bocor rahasia', async () => {
   const cases = [
-    event(chunk({ content: 'partial' })),
+    '',
     'data: {bad}\n\n',
     event({ error: { message: 'PRIVATE provider secret' } }),
     event(chunk({}, 'length')) + 'data: [DONE]\n\n',
@@ -276,4 +276,36 @@ test('OpenAiStreamer self-heals from openai-chat 404 to openai-responses and not
     protocol: 'openai-responses',
     adapter: 'aisdk:@opencode/ai/providers/openai-compatible/responses',
   });
+});
+
+
+test('tolerates HTTP 200 proxy EOF without [DONE] when content received, emits diagnostic errors, and retries reasoning_only once', async () => {
+  const proxyEofClient = new OpenAiStreamer(async () => new Response(event(chunk({ content: 'Jawaban lengkap tanpa DONE' }))));
+  const eofReply = await proxyEofClient.complete(request(), () => {});
+  assert.equal(eofReply.content, 'Jawaban lengkap tanpa DONE');
+
+  const reasoningLevels: unknown[] = [];
+  let attempt = 0;
+  const retryClient = new OpenAiStreamer(async (_url, init) => {
+    attempt += 1;
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    reasoningLevels.push(body.reasoning_effort);
+    if (attempt === 1) {
+      return new Response(event(chunk({ reasoning_content: 'Deep internal thoughts...' }, 'length')) + 'data: [DONE]\n\n');
+    }
+    return new Response(event(chunk({ content: 'Hasil akhir setelah retry' }, 'stop')) + 'data: [DONE]\n\n');
+  });
+  const retried = await retryClient.complete(request(), () => {});
+  assert.equal(attempt, 2);
+  assert.equal(reasoningLevels[0], 'high');
+  assert.equal(reasoningLevels[1], 'low');
+  assert.equal(retried.content, 'Hasil akhir setelah retry');
+
+  const alwaysReasoningOnly = new OpenAiStreamer(async () =>
+    new Response(event(chunk({ reasoning_content: 'Thinking only' }, 'stop')) + 'data: [DONE]\n\n'),
+  );
+  await assert.rejects(
+    alwaysReasoningOnly.complete(request(), () => {}),
+    /reasoning_only; chunks=\d+, bytes=\d+, elapsedMs=\d+, reasoning=true/,
+  );
 });

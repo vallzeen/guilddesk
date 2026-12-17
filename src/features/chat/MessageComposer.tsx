@@ -1,8 +1,10 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Image as ImageIcon, Paperclip, Send, X } from "lucide-react";
 import type { AttachmentItem } from "../../../shared/protocol";
 import { Button, Tooltip } from "../../components/ui";
 import { MENTION_OPTIONS } from "./constants";
+
+const MAX_COMPOSER_HEIGHT = 140;
 
 export interface MessageComposerProps {
   onSend: (
@@ -38,6 +40,20 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const adjustTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.min(el.scrollHeight, MAX_COMPOSER_HEIGHT);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY =
+      el.scrollHeight > MAX_COMPOSER_HEIGHT ? "auto" : "hidden";
+  }, []);
+
+  useLayoutEffect(() => {
+    adjustTextareaHeight();
+  }, [text, adjustTextareaHeight]);
 
   const filteredMentions = useMemo(() => {
     if (mentionQuery === null) return [];
@@ -95,6 +111,10 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
     setAttachments([]);
     setMentionQuery(null);
     setMentionStartIndex(-1);
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+      textareaRef.current.style.overflowY = "hidden";
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -279,7 +299,8 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
           }}
           onKeyDown={handleKeyDown}
           placeholder="Ketik pesan... gunakan @ untuk menyebut agent (@all, @lead, @coder)"
-          className="max-h-32 min-h-[32px] flex-1 resize-none bg-transparent py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+          style={{ maxHeight: `${MAX_COMPOSER_HEIGHT}px` }}
+          className="min-h-[32px] flex-1 resize-none bg-transparent py-1 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none overflow-y-hidden"
         />
 
         <Button

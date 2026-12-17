@@ -4,9 +4,17 @@ import { isRecord } from './ports.ts';
 import { abortError, checkAbort } from './turnManager.ts';
 
 export class ProviderStreamError extends Error {
-  constructor(message = 'Model stream invalid or incomplete') {
+  readonly code?: string;
+  readonly retryable?: boolean;
+
+  constructor(
+    message = 'Model stream invalid or incomplete',
+    options?: { code?: string; retryable?: boolean },
+  ) {
     super(message);
     this.name = 'ProviderStreamError';
+    this.code = options?.code;
+    this.retryable = options?.retryable;
   }
 }
 
@@ -20,12 +28,26 @@ function httpErrorMessage(status: number): string {
 
 class HttpStatusError extends ProviderStreamError {
   constructor(readonly status: number) {
-    super(httpErrorMessage(status));
+    super(httpErrorMessage(status), { code: `http_${status}` });
     this.name = 'HttpStatusError';
   }
 }
 
+interface StreamStats {
+  chunks: number;
+  bytes: number;
+  startedAt: number;
+  sawReasoning: boolean;
+}
+
+function formatStreamDiagnostic(code: string, stats: StreamStats): string {
+  const elapsedMs = Math.max(0, Date.now() - stats.startedAt);
+  return `Model stream failed (${code}; chunks=${stats.chunks}, bytes=${stats.bytes}, elapsedMs=${elapsedMs}, reasoning=${stats.sawReasoning})`;
+}
+
 const MISMATCH_STATUS_CODES = new Set([400, 404, 405, 422, 502]);
+const VALID_CHAT_FINISH_REASONS = new Set(['stop', 'tool_calls', 'length', 'end_turn', 'completed']);
+const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
 
 export function adapterForProtocol(protocol: ApiProtocolFormat): string {
   switch (protocol) {
@@ -60,7 +82,7 @@ export function resolveApiProtocol(
 function validateBaseUrl(baseUrl: string): URL {
   const url = new URL(baseUrl);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    throw new ProviderStreamError('Model endpoint invalid');
+    throw new ProviderStreamError('Model endpoint invalid', { code: 'invalid_endpoint' });
   }
   return url;
 }
@@ -106,7 +128,9 @@ export function googleStreamUrl(baseUrl: string, modelId: string, apiKey: string
 
 function count(value: unknown): number {
   if (value === undefined) return 0;
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new ProviderStreamError();
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ProviderStreamError('Invalid usage token count', { code: 'sse_parse_error' });
+  }
   return value;
 }
 
@@ -150,12 +174,61 @@ function cancellationOrAbort(pending: Promise<void>, signal: AbortSignal): Promi
   });
 }
 
+function readChunkWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs: number,
+  signal: AbortSignal,
+  stats: StreamStats,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      void reader.cancel().catch(() => {});
+      reject(new ProviderStreamError(formatStreamDiagnostic('idle_timeout', stats), { code: 'idle_timeout', retryable: true }));
+    }, idleTimeoutMs);
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+
+    reader.read().then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        resolve(result);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 async function readSseStream(
   response: Response,
   signal: AbortSignal,
+  idleTimeoutMs: number,
+  stats: StreamStats,
   onEvent: (eventType: string | undefined, payload: string) => boolean | void,
 ): Promise<void> {
-  if (!response.body) throw new ProviderStreamError('Model request failed');
+  if (!response.body) throw new ProviderStreamError('Model request failed', { code: 'empty_body' });
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const cancel = () => { void reader?.cancel().catch(() => {}); };
   signal.addEventListener('abort', cancel, { once: true });
@@ -166,7 +239,6 @@ async function readSseStream(
     let buffer = '';
     let eventName: string | undefined;
     let data: string[] = [];
-    let totalBytes = 0;
     let stopped = false;
 
     const flush = () => {
@@ -178,18 +250,28 @@ async function readSseStream(
       const currentEvent = eventName;
       data = [];
       eventName = undefined;
+      stats.chunks += 1;
       if (onEvent(currentEvent, payload) === true) stopped = true;
     };
 
     while (!stopped) {
-      const item = await reader.read();
+      const item = await readChunkWithTimeout(reader, idleTimeoutMs, signal, stats);
       checkAbort(signal);
       if (item.done) {
         buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const rawLine of buffer.split(/\r?\n/)) {
+            if (rawLine.startsWith('event:')) eventName = rawLine.slice(6).trim();
+            else if (rawLine.startsWith('data:')) data.push(rawLine.slice(5).replace(/^ /, ''));
+          }
+          flush();
+        }
         break;
       }
-      totalBytes += item.value.byteLength;
-      if (totalBytes > 8 * 1024 * 1024) throw new ProviderStreamError('Model stream exceeds limit');
+      stats.bytes += item.value.byteLength;
+      if (stats.bytes > 8 * 1024 * 1024) {
+        throw new ProviderStreamError(formatStreamDiagnostic('stream_size_exceeded', stats), { code: 'stream_size_exceeded' });
+      }
       buffer += decoder.decode(item.value, { stream: true });
       let end: number;
       while ((end = buffer.indexOf('\n')) >= 0) {
@@ -461,6 +543,7 @@ export async function testModelConnection(
 }
 
 export interface OpenAiStreamerOptions {
+  idleTimeoutMs?: number;
   onProtocolHealed?: (
     modelConfigId: string,
     apiProtocol: ApiProtocolFormat,
@@ -468,13 +551,15 @@ export interface OpenAiStreamerOptions {
   ) => void;
 }
 
-/** Tidak memakai SDK. Mendukung openai-chat, openai-responses, anthropic, dan google dengan auto-fallback. */
+/** Tidak memakai SDK. Mendukung openai-chat, openai-responses, anthropic, dan google dengan auto-fallback & retry ringan. */
 export class OpenAiStreamer implements ModelPort {
   private fetcher: typeof fetch;
+  private idleTimeoutMs: number;
   private onProtocolHealed?: OpenAiStreamerOptions['onProtocolHealed'];
 
   constructor(fetcher: typeof fetch = fetch, options: OpenAiStreamerOptions = {}) {
     this.fetcher = fetcher;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.onProtocolHealed = options.onProtocolHealed;
   }
 
@@ -482,21 +567,32 @@ export class OpenAiStreamer implements ModelPort {
     const { signal } = request;
     checkAbort(signal);
     if (!request.model.supportedReasoning.includes(request.agent.reasoningLevel)) {
-      throw new ProviderStreamError('Model reasoning level unsupported');
+      throw new ProviderStreamError('Model reasoning level unsupported', { code: 'unsupported_reasoning' });
     }
     const protocol = resolveApiProtocol(request.model);
     if (protocol === 'anthropic') return this.completeAnthropic(request, onDelta);
     if (protocol === 'google') return this.completeGoogle(request, onDelta);
 
+    let emittedAnyDelta = false;
+    const trackedOnDelta = (delta: string) => {
+      if (delta) emittedAnyDelta = true;
+      onDelta(delta);
+    };
+
+    const runProtocol = (req: ModelRequest, targetProtocol: ApiProtocolFormat, omitReasoning = false) =>
+      targetProtocol === 'openai-responses'
+        ? this.completeResponses(req, trackedOnDelta, omitReasoning)
+        : this.completeChat(req, trackedOnDelta, omitReasoning);
+
     try {
-      return protocol === 'openai-responses'
-        ? await this.completeResponses(request, onDelta)
-        : await this.completeChat(request, onDelta);
+      return await runProtocol(request, protocol, false);
     } catch (error) {
+      if (signal.aborted) throw abortError();
+
       const alt = alternateOpenAiProtocol(protocol);
       if (
         alt &&
-        !signal.aborted &&
+        !emittedAnyDelta &&
         error instanceof HttpStatusError &&
         MISMATCH_STATUS_CODES.has(error.status)
       ) {
@@ -509,29 +605,51 @@ export class OpenAiStreamer implements ModelPort {
             providerAdapter: altAdapter,
           },
         };
-        const reply =
-          alt === 'openai-responses'
-            ? await this.completeResponses(healedRequest, onDelta)
-            : await this.completeChat(healedRequest, onDelta);
+        const reply = await runProtocol(healedRequest, alt, false);
         this.onProtocolHealed?.(request.model.id, alt, altAdapter);
         return reply;
       }
+
+      if (
+        !emittedAnyDelta &&
+        error instanceof ProviderStreamError &&
+        error.retryable
+      ) {
+        const loweredReasoning =
+          request.agent.reasoningLevel !== 'off' && request.model.supportedReasoning.includes('low')
+            ? 'low'
+            : request.model.supportedReasoning.includes('off')
+              ? 'off'
+              : request.agent.reasoningLevel;
+        const retryRequest: ModelRequest = {
+          ...request,
+          agent: { ...request.agent, reasoningLevel: loweredReasoning },
+        };
+        const omitReasoning = loweredReasoning === 'off' || loweredReasoning === request.agent.reasoningLevel;
+        return await runProtocol(retryRequest, protocol, omitReasoning);
+      }
+
       throw error;
     }
   }
 
-  private async completeChat(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
+  private async completeChat(
+    request: ModelRequest,
+    onDelta: (delta: string) => void,
+    omitReasoning = false,
+  ): Promise<ModelReply> {
     const { signal } = request;
-    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    const cancel = () => { void reader?.cancel().catch(() => {}); };
-    signal.addEventListener('abort', cancel, { once: true });
+    const stats: StreamStats = { chunks: 0, bytes: 0, startedAt: Date.now(), sawReasoning: false };
     try {
+      const reasoningEffort = request.agent.reasoningLevel === 'off' ? 'none' : request.agent.reasoningLevel;
       const response = await responseOrAbort(this.fetcher(completionUrl(request.model.baseUrl), {
         method: 'POST', signal,
         headers: { Authorization: `Bearer ${request.model.apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: request.model.modelId, stream: true, stream_options: { include_usage: true },
-          reasoning_effort: request.agent.reasoningLevel === 'off' ? 'none' : request.agent.reasoningLevel,
+          model: request.model.modelId,
+          stream: true,
+          stream_options: { include_usage: true },
+          ...(!omitReasoning ? { reasoning_effort: reasoningEffort } : {}),
           messages: request.messages.map((message) => ({
             role: message.role, content: message.content,
             ...(message.toolCallId ? { tool_call_id: message.toolCallId } : {}),
@@ -542,63 +660,93 @@ export class OpenAiStreamer implements ModelPort {
           ...(request.functions.length ? { tools: request.functions.map((fn) => ({ type: 'function', function: fn })) } : {}),
         }),
       }), signal);
+
       if (!response.ok || !response.body) {
         if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
         throw new HttpStatusError(response.status);
       }
-      reader = response.body.getReader();
-      if (signal.aborted) { cancel(); throw abortError(); }
-      const decoder = new TextDecoder('utf-8', { fatal: true });
+
       const reply: ModelReply = { content: '', toolCalls: [] };
       const calls = new Map<number, ModelToolCall>();
-      let buffer = '';
-      let data: string[] = [];
       let done = false;
       let finished = false;
       let finishReason = '';
-      let totalBytes = 0;
-      const dispatch = () => {
-        if (!data.length) return;
-        const payload = data.join('\n');
-        data = [];
-        if (done) throw new ProviderStreamError();
-        if (payload === '[DONE]') { done = true; return; }
-        const value: unknown = JSON.parse(payload);
-        if (!isRecord(value) || value.error !== undefined || !Array.isArray(value.choices)) throw new ProviderStreamError();
+
+      await readSseStream(response, signal, this.idleTimeoutMs, stats, (_eventType, payload) => {
+        if (done) throw new ProviderStreamError(formatStreamDiagnostic('trailing_after_done', stats), { code: 'sse_parse_error' });
+        if (payload === '[DONE]') {
+          done = true;
+          return true;
+        }
+        let value: unknown;
+        try {
+          value = JSON.parse(payload);
+        } catch {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
+        if (!isRecord(value)) {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
+        if (value.error !== undefined) {
+          throw new ProviderStreamError(formatStreamDiagnostic('provider_error', stats), { code: 'provider_error' });
+        }
+        if (!Array.isArray(value.choices)) {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
         if (value.usage !== undefined && value.usage !== null) {
-          if (!isRecord(value.usage)) throw new ProviderStreamError();
+          if (!isRecord(value.usage)) throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
           const details = value.usage.completion_tokens_details;
-          if (details !== undefined && details !== null && !isRecord(details)) throw new ProviderStreamError();
+          if (details !== undefined && details !== null && !isRecord(details)) {
+            throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+          }
           reply.usage = {
-            promptTokens: count(value.usage.prompt_tokens), completionTokens: count(value.usage.completion_tokens),
+            promptTokens: count(value.usage.prompt_tokens),
+            completionTokens: count(value.usage.completion_tokens),
             reasoningTokens: count(isRecord(details) ? details.reasoning_tokens : undefined),
           };
         }
-        if (value.choices.length > 1) throw new ProviderStreamError();
+        if (value.choices.length > 1) {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
         for (const choice of value.choices) {
-          if (!isRecord(choice) || !isRecord(choice.delta) || finished) throw new ProviderStreamError();
+          if (!isRecord(choice) || !isRecord(choice.delta) || finished) {
+            throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+          }
           const delta = choice.delta;
+          if (
+            (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) ||
+            (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) ||
+            (typeof delta.thinking === 'string' && delta.thinking.length > 0)
+          ) {
+            stats.sawReasoning = true;
+          }
           if (delta.content !== undefined && delta.content !== null) {
-            if (typeof delta.content !== 'string') throw new ProviderStreamError();
+            if (typeof delta.content !== 'string') {
+              throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+            }
             reply.content += delta.content;
             onDelta(delta.content);
           }
           if (delta.tool_calls !== undefined) {
-            if (!Array.isArray(delta.tool_calls)) throw new ProviderStreamError();
+            if (!Array.isArray(delta.tool_calls)) {
+              throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+            }
             for (const part of delta.tool_calls) {
-              if (!isRecord(part) || typeof part.index !== 'number' || !Number.isInteger(part.index) || part.index < 0 || part.index > 63) throw new ProviderStreamError();
+              if (!isRecord(part) || typeof part.index !== 'number' || !Number.isInteger(part.index) || part.index < 0 || part.index > 63) {
+                throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+              }
               let call = calls.get(part.index);
               if (!call) { call = { id: '', name: '', arguments: '' }; calls.set(part.index, call); }
               if (part.id !== undefined) {
-                if (typeof part.id !== 'string') throw new ProviderStreamError();
+                if (typeof part.id !== 'string') throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
                 call.id += part.id;
               }
               if (part.function !== undefined) {
-                if (!isRecord(part.function)) throw new ProviderStreamError();
+                if (!isRecord(part.function)) throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
                 for (const key of ['name', 'arguments'] as const) {
                   const fragment = part.function[key];
                   if (fragment !== undefined) {
-                    if (typeof fragment !== 'string') throw new ProviderStreamError();
+                    if (typeof fragment !== 'string') throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
                     call[key] += fragment;
                   }
                 }
@@ -606,58 +754,71 @@ export class OpenAiStreamer implements ModelPort {
             }
           }
           if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
-            if (choice.finish_reason !== 'stop' && choice.finish_reason !== 'tool_calls') throw new ProviderStreamError('Model completion failed');
+            if (typeof choice.finish_reason !== 'string' || !VALID_CHAT_FINISH_REASONS.has(choice.finish_reason)) {
+              throw new ProviderStreamError(
+                formatStreamDiagnostic(`finish_reason=${String(choice.finish_reason)}`, stats),
+                { code: `finish_reason=${String(choice.finish_reason)}` },
+              );
+            }
             finished = true;
             finishReason = choice.finish_reason;
           }
         }
-      };
-      while (!done) {
-        const item = await reader.read();
-        checkAbort(signal);
-        if (item.done) {
-          buffer += decoder.decode();
-          break;
-        }
-        totalBytes += item.value.byteLength;
-        if (totalBytes > 8 * 1024 * 1024) throw new ProviderStreamError('Model stream exceeds limit');
-        buffer += decoder.decode(item.value, { stream: true });
-        let end: number;
-        while ((end = buffer.indexOf('\n')) >= 0) {
-          let line = buffer.slice(0, end);
-          buffer = buffer.slice(end + 1);
-          if (line.endsWith('\r')) line = line.slice(0, -1);
-          if (line === '') dispatch();
-          else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-          if (done) break;
-        }
-      }
-      if (!done || !finished) throw new ProviderStreamError();
+        return false;
+      });
+
       reply.toolCalls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
       const ids = new Set<string>();
       for (const call of reply.toolCalls) {
-        if (!call.id || !call.name || ids.has(call.id) || !isRecord(JSON.parse(call.arguments))) throw new ProviderStreamError();
+        let parsedArgs: unknown;
+        try {
+          parsedArgs = JSON.parse(call.arguments);
+        } catch {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
+        if (!call.id || !call.name || ids.has(call.id) || !isRecord(parsedArgs)) {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
         ids.add(call.id);
       }
-      if ((finishReason === 'tool_calls') !== (reply.toolCalls.length > 0)) throw new ProviderStreamError();
+
+      const hasContent = reply.content.trim().length > 0;
+      const hasTools = reply.toolCalls.length > 0;
+
+      if (finishReason === 'tool_calls' && !hasTools) {
+        throw new ProviderStreamError(formatStreamDiagnostic('missing_tool_calls', stats), { code: 'missing_tool_calls', retryable: true });
+      }
+      if (!hasContent && !hasTools) {
+        if (stats.chunks === 0) {
+          throw new ProviderStreamError(formatStreamDiagnostic('eof_before_chunk', stats), { code: 'eof_before_chunk', retryable: true });
+        }
+        if (stats.sawReasoning) {
+          throw new ProviderStreamError(formatStreamDiagnostic('reasoning_only', stats), { code: 'reasoning_only', retryable: true });
+        }
+        if (finishReason === 'length') {
+          throw new ProviderStreamError(formatStreamDiagnostic('finish_reason=length', stats), { code: 'finish_reason=length', retryable: true });
+        }
+        if (!finished) {
+          throw new ProviderStreamError(formatStreamDiagnostic('empty_content', stats), { code: 'empty_content', retryable: true });
+        }
+      }
+
       checkAbort(signal);
       return reply;
     } catch (error) {
       if (signal.aborted) throw abortError();
       if (error instanceof ProviderStreamError) throw error;
-      throw new ProviderStreamError();
-    } finally {
-      try {
-        if (reader) await cancellationOrAbort(reader.cancel(), signal);
-      } finally {
-        signal.removeEventListener('abort', cancel);
-        reader?.releaseLock();
-      }
+      throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
     }
   }
 
-  private async completeResponses(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
+  private async completeResponses(
+    request: ModelRequest,
+    onDelta: (delta: string) => void,
+    omitReasoning = false,
+  ): Promise<ModelReply> {
     const { signal } = request;
+    const stats: StreamStats = { chunks: 0, bytes: 0, startedAt: Date.now(), sawReasoning: false };
     try {
       const instructions = request.messages
         .filter((m) => m.role === 'system')
@@ -713,7 +874,7 @@ export class OpenAiStreamer implements ModelPort {
           instructions: instructions || 'You are a helpful assistant.',
           input,
           ...(tools.length ? { tools } : {}),
-          ...(reasoningEffort !== 'none' ? { reasoning: { effort: reasoningEffort } } : {}),
+          ...(!omitReasoning && reasoningEffort !== 'none' ? { reasoning: { effort: reasoningEffort } } : {}),
           stream: true,
           store: false,
         }),
@@ -728,14 +889,22 @@ export class OpenAiStreamer implements ModelPort {
       const callMap = new Map<string, ModelToolCall>();
       const callOrder: string[] = [];
       let completed = false;
+      let incompleteReason = '';
 
-      await readSseStream(response, signal, (eventType, payload) => {
+      await readSseStream(response, signal, this.idleTimeoutMs, stats, (eventType, payload) => {
         if (payload === '[DONE]') {
           completed = true;
           return true;
         }
-        const value: unknown = JSON.parse(payload);
-        if (!isRecord(value)) throw new ProviderStreamError();
+        let value: unknown;
+        try {
+          value = JSON.parse(payload);
+        } catch {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
+        if (!isRecord(value)) {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
         const type = typeof value.type === 'string' ? value.type : eventType ?? '';
 
         if (type === 'response.failed' || type === 'error') {
@@ -744,11 +913,13 @@ export class OpenAiStreamer implements ModelPort {
             : isRecord(value.response) && isRecord(value.response.error)
               ? value.response.error
               : undefined;
-          const msg = typeof errObj?.message === 'string' ? errObj.message : 'Upstream Responses API error';
-          throw new ProviderStreamError(msg);
+          const msg = typeof errObj?.message === 'string' ? errObj.message : formatStreamDiagnostic('provider_error', stats);
+          throw new ProviderStreamError(msg, { code: 'provider_error' });
         }
 
-        if (type === 'response.output_text.delta' && typeof value.delta === 'string') {
+        if (type.startsWith('response.reasoning')) {
+          stats.sawReasoning = true;
+        } else if (type === 'response.output_text.delta' && typeof value.delta === 'string') {
           reply.content += value.delta;
           onDelta(value.delta);
         } else if (type === 'response.output_item.added' && isRecord(value.item) && value.item.type === 'function_call') {
@@ -780,6 +951,12 @@ export class OpenAiStreamer implements ModelPort {
             name: name || callMap.get(itemId)?.name || '',
             arguments: args || callMap.get(itemId)?.arguments || '{}',
           });
+        } else if (type === 'response.incomplete') {
+          const resp = isRecord(value.response) ? value.response : undefined;
+          const details = resp && isRecord(resp.incomplete_details) ? resp.incomplete_details : undefined;
+          incompleteReason = typeof details?.reason === 'string' ? details.reason : 'length';
+          completed = true;
+          return true;
         } else if (type === 'response.completed') {
           completed = true;
           const resp = isRecord(value.response) ? value.response : undefined;
@@ -797,24 +974,51 @@ export class OpenAiStreamer implements ModelPort {
         return false;
       });
 
-      if (!completed) throw new ProviderStreamError('Responses API stream ended before completion');
       reply.toolCalls = callOrder
         .map((key) => callMap.get(key)!)
         .filter((call) => Boolean(call.id && call.name));
       for (const call of reply.toolCalls) {
-        if (!isRecord(JSON.parse(call.arguments))) throw new ProviderStreamError('Invalid tool call arguments');
+        let parsedArgs: unknown;
+        try {
+          parsedArgs = JSON.parse(call.arguments);
+        } catch {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
+        if (!isRecord(parsedArgs)) {
+          throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
+        }
       }
+
+      const hasContent = reply.content.trim().length > 0;
+      const hasTools = reply.toolCalls.length > 0;
+
+      if (!hasContent && !hasTools) {
+        if (stats.chunks === 0) {
+          throw new ProviderStreamError(formatStreamDiagnostic('eof_before_chunk', stats), { code: 'eof_before_chunk', retryable: true });
+        }
+        if (stats.sawReasoning) {
+          throw new ProviderStreamError(formatStreamDiagnostic('reasoning_only', stats), { code: 'reasoning_only', retryable: true });
+        }
+        if (incompleteReason) {
+          throw new ProviderStreamError(formatStreamDiagnostic(`finish_reason=${incompleteReason}`, stats), { code: `finish_reason=${incompleteReason}`, retryable: true });
+        }
+        if (!completed) {
+          throw new ProviderStreamError(formatStreamDiagnostic('empty_content', stats), { code: 'empty_content', retryable: true });
+        }
+      }
+
       checkAbort(signal);
       return reply;
     } catch (error) {
       if (signal.aborted) throw abortError();
       if (error instanceof ProviderStreamError) throw error;
-      throw new ProviderStreamError();
+      throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
     }
   }
 
   private async completeAnthropic(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
     const { signal } = request;
+    const stats: StreamStats = { chunks: 0, bytes: 0, startedAt: Date.now(), sawReasoning: false };
     try {
       const system = request.messages
         .filter((m) => m.role === 'system')
@@ -868,7 +1072,7 @@ export class OpenAiStreamer implements ModelPort {
 
       if (!response.ok || !response.body) {
         if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
-        throw new ProviderStreamError('Anthropic model request failed');
+        throw new HttpStatusError(response.status);
       }
 
       const reply: ModelReply = { content: '', toolCalls: [] };
@@ -877,16 +1081,16 @@ export class OpenAiStreamer implements ModelPort {
       let completionTokens = 0;
       let stopped = false;
 
-      await readSseStream(response, signal, (eventType, payload) => {
+      await readSseStream(response, signal, this.idleTimeoutMs, stats, (eventType, payload) => {
         const value: unknown = JSON.parse(payload);
-        if (!isRecord(value)) throw new ProviderStreamError();
+        if (!isRecord(value)) throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
         const type = typeof value.type === 'string' ? value.type : eventType ?? '';
 
         if (type === 'error') {
           const errMsg = isRecord(value.error) && typeof value.error.message === 'string'
             ? value.error.message
-            : 'Anthropic stream error';
-          throw new ProviderStreamError(errMsg);
+            : formatStreamDiagnostic('provider_error', stats);
+          throw new ProviderStreamError(errMsg, { code: 'provider_error' });
         }
         if (type === 'message_start' && isRecord(value.message) && isRecord(value.message.usage)) {
           promptTokens = count(value.message.usage.input_tokens);
@@ -897,11 +1101,15 @@ export class OpenAiStreamer implements ModelPort {
               name: typeof value.content_block.name === 'string' ? value.content_block.name : '',
               arguments: '',
             });
+          } else if (value.content_block.type === 'thinking') {
+            stats.sawReasoning = true;
           }
         } else if (type === 'content_block_delta' && isRecord(value.delta)) {
           if (value.delta.type === 'text_delta' && typeof value.delta.text === 'string') {
             reply.content += value.delta.text;
             onDelta(value.delta.text);
+          } else if (value.delta.type === 'thinking_delta') {
+            stats.sawReasoning = true;
           } else if (
             value.delta.type === 'input_json_delta' &&
             typeof value.delta.partial_json === 'string' &&
@@ -919,10 +1127,15 @@ export class OpenAiStreamer implements ModelPort {
         return false;
       });
 
-      if (!stopped) throw new ProviderStreamError('Anthropic stream incomplete');
       reply.toolCalls = [...blocks.entries()]
         .sort(([a], [b]) => a - b)
         .map(([, call]) => ({ ...call, arguments: call.arguments || '{}' }));
+      if (!stopped && !reply.content.trim() && !reply.toolCalls.length) {
+        throw new ProviderStreamError(
+          formatStreamDiagnostic(stats.sawReasoning ? 'reasoning_only' : 'empty_content', stats),
+          { code: stats.sawReasoning ? 'reasoning_only' : 'empty_content' },
+        );
+      }
       if (promptTokens || completionTokens) {
         reply.usage = { promptTokens, completionTokens, reasoningTokens: 0 };
       }
@@ -931,12 +1144,13 @@ export class OpenAiStreamer implements ModelPort {
     } catch (error) {
       if (signal.aborted) throw abortError();
       if (error instanceof ProviderStreamError) throw error;
-      throw new ProviderStreamError();
+      throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
     }
   }
 
   private async completeGoogle(request: ModelRequest, onDelta: (delta: string) => void): Promise<ModelReply> {
     const { signal } = request;
+    const stats: StreamStats = { chunks: 0, bytes: 0, startedAt: Date.now(), sawReasoning: false };
     try {
       const systemText = request.messages
         .filter((m) => m.role === 'system')
@@ -971,23 +1185,30 @@ export class OpenAiStreamer implements ModelPort {
 
       if (!response.ok || !response.body) {
         if (response.body) await cancellationOrAbort(response.body.cancel(), signal);
-        throw new ProviderStreamError('Google model request failed');
+        throw new HttpStatusError(response.status);
       }
 
       const reply: ModelReply = { content: '', toolCalls: [] };
-      await readSseStream(response, signal, (_eventType, payload) => {
+      await readSseStream(response, signal, this.idleTimeoutMs, stats, (_eventType, payload) => {
         if (payload === '[DONE]') return true;
         const value: unknown = JSON.parse(payload);
-        if (!isRecord(value)) throw new ProviderStreamError();
+        if (!isRecord(value)) throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
         if (isRecord(value.error)) {
-          throw new ProviderStreamError(typeof value.error.message === 'string' ? value.error.message : 'Google stream error');
+          throw new ProviderStreamError(
+            typeof value.error.message === 'string' ? value.error.message : formatStreamDiagnostic('provider_error', stats),
+            { code: 'provider_error' },
+          );
         }
         if (Array.isArray(value.candidates) && isRecord(value.candidates[0])) {
           const content = isRecord(value.candidates[0].content) ? value.candidates[0].content : undefined;
           const parts = content && Array.isArray(content.parts) ? content.parts : [];
           for (const part of parts) {
             if (!isRecord(part)) continue;
-            if (typeof part.text === 'string' && part.thought !== true) {
+            if (part.thought === true) {
+              stats.sawReasoning = true;
+              continue;
+            }
+            if (typeof part.text === 'string') {
               reply.content += part.text;
               onDelta(part.text);
             }
@@ -1010,12 +1231,19 @@ export class OpenAiStreamer implements ModelPort {
         return false;
       });
 
+      if (!reply.content.trim() && !reply.toolCalls.length) {
+        throw new ProviderStreamError(
+          formatStreamDiagnostic(stats.sawReasoning ? 'reasoning_only' : 'empty_content', stats),
+          { code: stats.sawReasoning ? 'reasoning_only' : 'empty_content' },
+        );
+      }
+
       checkAbort(signal);
       return reply;
     } catch (error) {
       if (signal.aborted) throw abortError();
       if (error instanceof ProviderStreamError) throw error;
-      throw new ProviderStreamError();
+      throw new ProviderStreamError(formatStreamDiagnostic('sse_parse_error', stats), { code: 'sse_parse_error' });
     }
   }
 }

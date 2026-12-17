@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -13,9 +13,10 @@ import type {
   WarningNoteItem,
 } from "../../../shared/protocol";
 import { AgentAvatar, Badge, Button, Tabs } from "../../components/ui";
-import { CORE_AGENT_MAP } from "./constants";
+import { CORE_AGENTS, CORE_AGENT_MAP } from "./constants";
 
 type TelemetryTab = "usage" | "activity" | "warnings";
+type AgentDisplayStatus = "bekerja" | "selesai" | "error" | "idle";
 
 export interface TelemetryPanelProps {
   contextItems: AgentContextTelemetry[];
@@ -30,6 +31,9 @@ export interface TelemetryPanelProps {
 }
 
 function formatTokens(n: number): string {
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(1)}M`;
+  }
   if (n >= 1000) {
     return `${(n / 1000).toFixed(1)}k`;
   }
@@ -58,6 +62,32 @@ const ACTIVITY_LABELS: Record<
   auditing: { label: "Auditing", variant: "warning" },
 };
 
+const STATUS_META: Record<
+  AgentDisplayStatus,
+  { label: string; dotClass: string; textClass: string }
+> = {
+  bekerja: {
+    label: "bekerja",
+    dotClass: "bg-[var(--accent-primary)] animate-pulse",
+    textClass: "text-[var(--accent-primary)]",
+  },
+  selesai: {
+    label: "selesai",
+    dotClass: "bg-[var(--status-success)]",
+    textClass: "text-[var(--status-success)]",
+  },
+  error: {
+    label: "error",
+    dotClass: "bg-[var(--status-danger)]",
+    textClass: "text-[var(--status-danger)]",
+  },
+  idle: {
+    label: "idle",
+    dotClass: "bg-[var(--text-muted)]/50",
+    textClass: "text-[var(--text-muted)]",
+  },
+};
+
 export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
   contextItems,
   activities,
@@ -72,16 +102,85 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
   const [activeTab, setActiveTab] = useState<TelemetryTab>("usage");
   const asideRef = useRef<HTMLElement | null>(null);
 
-  const totalUsed = contextItems.reduce((sum, item) => sum + item.usedTokens, 0);
-  const totalSystem = contextItems.reduce(
+  const canonicalContextItems = useMemo<AgentContextTelemetry[]>(() => {
+    const byId = new Map(contextItems.map((item) => [item.agentId, item]));
+    const orderedIds: string[] = [];
+    const pushUnique = (id: string) => {
+      if (!orderedIds.includes(id)) orderedIds.push(id);
+    };
+
+    for (const core of CORE_AGENTS) {
+      const profile = agentProfiles[core.id];
+      if (!profile || profile.enabled) pushUnique(core.id);
+    }
+    for (const profile of Object.values(agentProfiles)) {
+      if (profile.enabled) pushUnique(profile.id);
+    }
+    for (const item of contextItems) {
+      pushUnique(item.agentId);
+    }
+
+    return orderedIds.map((agentId) => {
+      const existing = byId.get(agentId);
+      if (existing) return existing;
+      return {
+        agentId,
+        usedTokens: 0,
+        maxTokens: 128000,
+        systemPromptTokens: 0,
+        activeContextTokens: 0,
+        fileBufferTokens: 0,
+      };
+    });
+  }, [contextItems, agentProfiles]);
+
+  const statusByAgent = useMemo(() => {
+    const map = new Map<string, AgentDisplayStatus>();
+    const latestActivity = new Map<string, AgentActivityLog>();
+    for (const act of activities) {
+      if (!latestActivity.has(act.agentId)) {
+        latestActivity.set(act.agentId, act);
+      }
+    }
+    const criticalWarningAgents = new Set(
+      warnings
+        .filter((w) => w.severity === "critical")
+        .map((w) => w.sourceAgentId),
+    );
+
+    for (const item of canonicalContextItems) {
+      const act = latestActivity.get(item.agentId);
+      if (act && act.status !== "idle") {
+        map.set(item.agentId, "bekerja");
+      } else if (criticalWarningAgents.has(item.agentId)) {
+        map.set(item.agentId, "error");
+      } else if (item.usedTokens > 0 || act) {
+        map.set(item.agentId, "selesai");
+      } else {
+        map.set(item.agentId, "idle");
+      }
+    }
+    return map;
+  }, [canonicalContextItems, activities, warnings]);
+
+  const contextWindowOrdered = useMemo(() => {
+    return [...canonicalContextItems].sort((a, b) => {
+      const aActive = statusByAgent.get(a.agentId) === "bekerja" ? 1 : 0;
+      const bActive = statusByAgent.get(b.agentId) === "bekerja" ? 1 : 0;
+      return bActive - aActive;
+    });
+  }, [canonicalContextItems, statusByAgent]);
+
+  const totalUsed = canonicalContextItems.reduce((sum, item) => sum + item.usedTokens, 0);
+  const totalSystem = canonicalContextItems.reduce(
     (sum, item) => sum + item.systemPromptTokens,
     0,
   );
-  const totalActive = contextItems.reduce(
+  const totalActive = canonicalContextItems.reduce(
     (sum, item) => sum + item.activeContextTokens,
     0,
   );
-  const totalBuffer = contextItems.reduce(
+  const totalBuffer = canonicalContextItems.reduce(
     (sum, item) => sum + item.fileBufferTokens,
     0,
   );
@@ -109,7 +208,7 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
         isResizing ? "transition-none" : "transition-[width] duration-150 ease-out",
       ].join(" ")}
     >
-      {/* Top: Context Window Monitor */}
+      {/* Top: Context Window Monitor (all agents, active sorted first) */}
       <section
         style={{ height: `${topHeightPct}%` }}
         className="flex min-h-[150px] shrink-0 flex-col overflow-hidden"
@@ -135,8 +234,10 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2.5 min-w-0">
-          {contextItems.map((item) => {
+          {contextWindowOrdered.map((item) => {
             const agent = resolveAgent(item.agentId);
+            const status = statusByAgent.get(item.agentId) ?? "idle";
+            const statusMeta = STATUS_META[status];
             const pct =
               item.maxTokens > 0
                 ? Math.min(100, Math.round((item.usedTokens / item.maxTokens) * 100))
@@ -149,9 +250,17 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
                   : agent.color;
 
             return (
-              <div key={item.agentId} className="space-y-1.5 min-w-0">
+              <div
+                key={item.agentId}
+                className={[
+                  "space-y-1.5 rounded-lg p-1.5 -mx-1.5 transition-colors min-w-0",
+                  status === "bekerja"
+                    ? "bg-[var(--accent-primary)]/10 ring-1 ring-[var(--accent-primary)]/35"
+                    : "",
+                ].join(" ")}
+              >
                 <div className="flex items-center justify-between gap-2 text-[13px] min-w-0">
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
                     <AgentAvatar
                       avatarUrl={agent.avatarUrl}
                       role={agent.role}
@@ -160,22 +269,26 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
                       initials={agent.initials}
                       size="xs"
                     />
-                    <span className="truncate font-medium text-[var(--text-primary)]">
+                    <span className="font-medium text-[var(--text-primary)] whitespace-nowrap">
                       {agent.handle}
                     </span>
+                    <span
+                      title={`Status: ${statusMeta.label}`}
+                      className={`h-2 w-2 shrink-0 rounded-full ${statusMeta.dotClass}`}
+                    />
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0 font-mono-num tabular-nums text-[12.5px] text-[var(--text-muted)]">
+                  <div className="flex items-center gap-1 shrink-0 font-mono-num tabular-nums text-[12px] text-[var(--text-muted)]">
                     <span>
-                      {formatTokens(item.usedTokens)} /{" "}
-                      {formatTokens(item.maxTokens)}
+                      {formatTokens(item.usedTokens)}/{formatTokens(item.maxTokens)}
                     </span>
                     <button
                       type="button"
                       onClick={() => onCompact(item.agentId)}
                       title={`Compact konteks ${agent.displayName}`}
-                      className="rounded px-1.5 py-0.5 text-[12px] font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
+                      aria-label={`Compact konteks ${agent.displayName}`}
+                      className="rounded p-1 text-[var(--accent-primary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
                     >
-                      Compact
+                      <Minimize2 className="h-3 w-3" />
                     </button>
                   </div>
                 </div>
@@ -249,12 +362,19 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
               </div>
 
               <div className="space-y-2">
-                {contextItems.map((item) => {
+                {canonicalContextItems.map((item) => {
                   const agent = resolveAgent(item.agentId);
+                  const status = statusByAgent.get(item.agentId) ?? "idle";
+                  const statusMeta = STATUS_META[status];
                   return (
                     <div
                       key={item.agentId}
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2.5 min-w-0"
+                      className={[
+                        "rounded-lg border px-3 py-2.5 min-w-0 transition-colors",
+                        status === "bekerja"
+                          ? "border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/10"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70",
+                      ].join(" ")}
                     >
                       <div className="flex items-center justify-between gap-2 text-[13px]">
                         <div className="flex items-center gap-2 min-w-0">
@@ -273,9 +393,19 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
                             {agent.displayName}
                           </span>
                         </div>
-                        <span className="shrink-0 font-mono-num tabular-nums text-[13px] font-semibold text-[var(--text-primary)]">
-                          {item.usedTokens.toLocaleString("id-ID")}
-                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`inline-flex items-center gap-1 text-[12px] font-medium ${statusMeta.textClass}`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${statusMeta.dotClass}`}
+                            />
+                            <span>{statusMeta.label}</span>
+                          </span>
+                          <span className="font-mono-num tabular-nums text-[13px] font-semibold text-[var(--text-primary)]">
+                            {item.usedTokens.toLocaleString("id-ID")}
+                          </span>
+                        </div>
                       </div>
                       <div className="mt-1.5 flex items-center justify-between gap-2 text-[12.5px] font-mono-num tabular-nums text-[var(--text-muted)]">
                         <span>Sys {formatTokens(item.systemPromptTokens)}</span>

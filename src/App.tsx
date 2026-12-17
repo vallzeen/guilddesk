@@ -227,10 +227,17 @@ export function App() {
         }
 
         case "telemetry:context": {
-          setContextByGroup((prev) => ({
-            ...prev,
-            [event.groupId]: event.items,
-          }));
+          setContextByGroup((prev) => {
+            const base = prev[event.groupId] ?? createZeroContextTelemetry();
+            const map = new Map(base.map((item) => [item.agentId, item]));
+            for (const incoming of event.items) {
+              map.set(incoming.agentId, incoming);
+            }
+            return {
+              ...prev,
+              [event.groupId]: [...map.values()],
+            };
+          });
           break;
         }
 

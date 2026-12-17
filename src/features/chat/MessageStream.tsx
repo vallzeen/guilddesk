@@ -491,8 +491,31 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                   )}
                 </div>
 
-                {/* Message content (Safe Markdown) */}
-                {msg.content && <MarkdownMessage content={msg.content} />}
+                {/* Message content (Safe Markdown + optional handoff badge) */}
+                {(() => {
+                  const handoffMatch = /\n*→ diserahkan ke (@[\w-]+)\s*$/.exec(
+                    msg.content,
+                  );
+                  const bodyText = handoffMatch
+                    ? msg.content.slice(0, handoffMatch.index).trimEnd()
+                    : msg.content;
+                  const handoffTarget = handoffMatch?.[1];
+                  return (
+                    <>
+                      {bodyText && <MarkdownMessage content={bodyText} />}
+                      {handoffTarget && (
+                        <div className="mt-2">
+                          <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-primary)]/10 px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-primary)]">
+                            <span>→ diserahkan ke</span>
+                            <span className="font-mono font-semibold">
+                              {handoffTarget}
+                            </span>
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
                 {/* Plan Approval Gate Card */}
                 {msg.planProposal && (
