@@ -1,3 +1,5 @@
+GuildDesk is a Windows desktop application for running multiple AI agents in a single workspace. It is built with Tauri, React, and a local Node.js engine, and includes provider/model configuration and token usage tracking.
+
 # GuildDesk
 
 Aplikasi desktop Windows berbasis Tauri v2, React, dan engine Node.js lokal pada `127.0.0.1:47821`.
