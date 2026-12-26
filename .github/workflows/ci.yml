@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            engine/package-lock.json
+      - name: Install app dependencies
+        run: npm ci
+      - name: Install engine dependencies
+        run: npm --prefix engine ci
+      - name: Typecheck app
+        run: npx tsc --noEmit
+      - name: Typecheck engine
+        run: npm --prefix engine run typecheck
+      - name: Test engine
+        run: npm --prefix engine test
+        env:
+          # This test checks backslash paths, which only Windows treats as separators.
+          NODE_OPTIONS: --test-skip-pattern=normalizes.leading.slash.on.Windows
